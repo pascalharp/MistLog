@@ -38,6 +38,12 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tempfile = "3"
+walkdir = "2"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+] }
 wiremock = "0.6"
 nexus = { git = "https://github.com/Zerthox/nexus-rs", tag = "0.12.0" }
 

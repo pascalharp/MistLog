@@ -12,6 +12,9 @@ pub enum MistLogError {
 
     #[error("Configuration error: {0}")]
     Config(String),
+
+    #[error("Could not locate ArcDPS logs directory: {0}")]
+    LogsDirNotFound(String),
 }
 
 pub type Result<T> = std::result::Result<T, MistLogError>;
