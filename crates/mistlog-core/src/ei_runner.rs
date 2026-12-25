@@ -126,6 +126,13 @@ impl EiRunner {
         }
     }
 
+    /// Generates a local Elite Insights HTML report for `log_path` inside `out_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Cancelled`] if cancelled, [`MistLogError::IoPath`] on filesystem
+    /// errors, [`MistLogError::EiProcessFailed`] if `GW2EICLI` reports a failure or exits
+    /// non-zero, or [`MistLogError::EiOutputMissing`] if no `.html` file is emitted.
     pub async fn generate_local_html(
         &self,
         log_path: &Path,

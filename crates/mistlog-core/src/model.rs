@@ -10,6 +10,14 @@ use crate::constants::{
 pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Typed Guild Wars 2 core profession or elite specialization (including *Visions of Eternity*).
+///
+/// ```
+/// use mistlog_core::Profession;
+///
+/// let spec = Profession::from_ei_name("firebrand");
+/// assert_eq!(spec, Profession::Firebrand);
+/// assert_eq!(spec.as_str(), "Firebrand");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Profession {
     // Guardian

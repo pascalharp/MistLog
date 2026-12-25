@@ -13,6 +13,14 @@ pub enum LogFormat {
     EvtcZip,
 }
 
+/// Timestamp parsed from an `ArcDPS` log filename (`YYYYMMDD-HHMMSS`).
+///
+/// ```
+/// use mistlog_core::LogTimestamp;
+///
+/// let ts = LogTimestamp::parse_from_filename("20261225-201530.zevtc").unwrap();
+/// assert_eq!(ts.to_string(), "2026-12-25 20:15:30");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LogTimestamp {
     pub year: u16,
@@ -122,6 +130,10 @@ pub fn detect_log_format(file_name: &str) -> Option<LogFormat> {
 
 /// Recursively scans `root` for `ArcDPS` combat logs without reading file contents.
 /// Results are sorted newest-first by filename timestamp, then file modification time.
+///
+/// # Errors
+///
+/// Returns [`MistLogError::LogsDirNotFound`] if `root` does not exist.
 pub fn scan_logs_dir(root: &Path) -> Result<Vec<LogEntry>> {
     if !root.exists() {
         return Err(MistLogError::LogsDirNotFound(format!(

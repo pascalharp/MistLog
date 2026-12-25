@@ -19,6 +19,15 @@ const REPORTS_DIR_NAME: &str = "reports";
 const CACHE_KEY_HEX_LEN: usize = 64;
 
 /// Validated 64-character lowercase SHA-256 hex digest identifying a cached report.
+/// Validated 64-character lowercase SHA-256 hex digest identifying a cached report.
+///
+/// ```
+/// use mistlog_core::CacheKey;
+///
+/// let key = CacheKey::from_parts("boss/20261225-200000.zevtc", 1024, 1_700_000_000);
+/// assert_eq!(key.as_str().len(), 64);
+/// assert_eq!(key.as_str().parse::<CacheKey>().unwrap(), key);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct CacheKey(String);
@@ -138,6 +147,11 @@ impl ReportCache {
     /// Opens or initializes a capped LRU disk cache storing `postcard` report payloads.
     /// Automatically wipes stale entries if `index.json` has a mismatched schema version
     /// or cannot be parsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if the cache directory or an existing `index.json`
+    /// cannot be accessed (other than `NotFound`), or if resetting the cache fails.
     pub fn open(cache_dir: PathBuf, max_entries: usize, max_mb: u64) -> Result<Self> {
         let reports_dir = cache_dir.join(REPORTS_DIR_NAME);
         let index_path = cache_dir.join(INDEX_FILE_NAME);
@@ -181,14 +195,31 @@ impl ReportCache {
         &self.cache_dir
     }
 
+    /// Fetches a cached report by `key` and refreshes its LRU sequence number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] on unexpected I/O errors reading the payload or updating
+    /// `index.json`, or [`MistLogError::Json`] if persisting `index.json` fails.
     pub fn get(&mut self, key: &CacheKey) -> Result<Option<CompactReport>> {
         self.get_at(key, now_unix_secs())
     }
 
+    /// Inserts or updates a cached report, evicting least-recently-used entries if over caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::CacheCodec`] if `postcard` encoding fails, or
+    /// [`MistLogError::IoPath`] / [`MistLogError::Json`] if writing the payload or index fails.
     pub fn put(&mut self, key: &CacheKey, entry: &LogEntry, report: &CompactReport) -> Result<()> {
         self.put_at(key, entry, report, now_unix_secs())
     }
 
+    /// Updates persisted `dps.report` / Wingman export metadata for an existing cache entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] or [`MistLogError::Json`] if persisting `index.json` fails.
     pub fn set_export_links(
         &mut self,
         key: &CacheKey,
@@ -218,6 +249,12 @@ impl ReportCache {
         items
     }
 
+    /// Deletes all cached report payloads and resets `index.json` to an empty state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if removing or recreating the cache directory fails, or
+    /// [`MistLogError::Json`] if writing the empty index fails.
     pub fn clear(&mut self) -> Result<()> {
         if self.reports_dir.exists() {
             fs::remove_dir_all(&self.reports_dir)

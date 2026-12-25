@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::constants::DEFAULT_EI_MEMORY_LIMIT_MB;
 use crate::error::{MistLogError, Result};
 
+/// User configuration persisted as JSON.
+///
+/// ```
+/// use mistlog_core::AppConfig;
+///
+/// let cfg = AppConfig::default();
+/// assert_eq!(cfg.max_auto_parse_mb, 25);
+/// assert_eq!(cfg.ei_memory_limit_mb, 2048);
+/// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -59,6 +68,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Loads configuration from `path`, returning [`Self::default()`] if the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if the file exists but cannot be read, or
+    /// [`MistLogError::Json`] if its contents are not valid JSON.
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let content = match fs::read_to_string(path) {
             Ok(content) => content,
@@ -73,6 +88,12 @@ impl AppConfig {
         Ok(config)
     }
 
+    /// Saves configuration as pretty-printed JSON to `path`, creating parent directories as needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if creating parent directories or writing the file fails,
+    /// or [`MistLogError::Json`] if serialization fails.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()

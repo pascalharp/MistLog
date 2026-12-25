@@ -23,6 +23,11 @@ pub struct ResolvedLogDir {
 /// 1. `config.custom_logs_dir`
 /// 2. `<gw2_dir>/addons/arcdps/arcdps.ini` (`[main]` -> `boss_encounter_path`)
 /// 3. `<Documents>/Guild Wars 2/addons/arcdps/arcdps.cbtlogs`
+///
+/// # Errors
+///
+/// Returns [`MistLogError::LogsDirNotFound`] if no override is configured and the system
+/// Documents directory cannot be determined.
 pub fn resolve_logs_dir(config: &AppConfig, gw2_dir: Option<&Path>) -> Result<ResolvedLogDir> {
     resolve_logs_dir_with_documents(config, gw2_dir, default_documents_dir())
 }

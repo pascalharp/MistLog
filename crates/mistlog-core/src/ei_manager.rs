@@ -67,10 +67,20 @@ pub struct EiManager {
 }
 
 impl EiManager {
+    /// Creates a manager targeting the official GitHub Releases API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Http`] if building the underlying HTTP client fails.
     pub fn new(ei_dir: PathBuf) -> Result<Self> {
         Self::with_api_base_url(ei_dir, GITHUB_API_BASE_URL)
     }
 
+    /// Creates a manager targeting a custom GitHub API base URL (for example a mock server).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Http`] if building the underlying HTTP client fails.
     pub fn with_api_base_url(ei_dir: PathBuf, api_base_url: &str) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
@@ -110,6 +120,13 @@ impl EiManager {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
+    /// Queries GitHub Releases for the latest `GW2EICLI.zip` metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Cancelled`] if cancelled, [`MistLogError::Http`] on network or
+    /// HTTP status failures, or [`MistLogError::EiReleaseAssetMissing`] if `GW2EICLI.zip` is
+    /// absent from the release.
     pub async fn check_latest_release(&self, cancel: CancellationToken) -> Result<EiReleaseInfo> {
         let url = format!("{}/repos/{EI_REPO}/releases/latest", self.api_base_url);
         let response = tokio::select! {
@@ -143,6 +160,14 @@ impl EiManager {
         })
     }
 
+    /// Downloads, verifies (when a SHA-256 digest is provided), and atomically installs `release`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Cancelled`] if cancelled, [`MistLogError::Http`] on download
+    /// errors, [`MistLogError::DigestMismatch`] on checksum mismatch, [`MistLogError::Zip`] on
+    /// corrupt or unsafe archives, [`MistLogError::IoPath`] on filesystem errors, or
+    /// [`MistLogError::TaskJoin`] if the blocking install worker panics.
     pub async fn install_or_update(
         &self,
         release: &EiReleaseInfo,

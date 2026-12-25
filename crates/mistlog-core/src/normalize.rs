@@ -24,6 +24,11 @@ use crate::parser::LogParser;
 
 /// Streams and deserializes a raw `GW2EIJSON` file using `BufReader`, then normalizes it into
 /// a lean [`CompactReport`].
+///
+/// # Errors
+///
+/// Returns [`MistLogError::IoPath`] if opening the file fails or [`MistLogError::Json`] if
+/// deserialization fails.
 pub fn parse_and_normalize_file(json_path: &Path) -> Result<CompactReport> {
     let file = File::open(json_path).map_err(|err| MistLogError::io_path(json_path, err))?;
     let reader = BufReader::new(file);
@@ -33,6 +38,11 @@ pub fn parse_and_normalize_file(json_path: &Path) -> Result<CompactReport> {
 
 /// Runs a [`LogParser`], normalizes the emitted temp JSON on a blocking worker, and immediately
 /// drops [`crate::parser::RawJsonOutput`] so the large temp `.json` file is deleted.
+///
+/// # Errors
+///
+/// Propagates parser errors from `parser`, [`MistLogError::TaskJoin`] if the blocking worker
+/// panics, or [`MistLogError::IoPath`] / [`MistLogError::Json`] if normalizing fails.
 pub async fn parse_log_to_compact(
     parser: &dyn LogParser,
     log_path: &Path,
