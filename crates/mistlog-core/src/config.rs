@@ -1,0 +1,119 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub custom_logs_dir: Option<PathBuf>,
+    pub custom_ei_path: Option<PathBuf>,
+    pub max_auto_parse_mb: u64,
+    pub cache_max_entries: usize,
+    pub cache_max_mb: u64,
+    pub parse_combat_replay_html: bool,
+    pub dps_report_user_token: Option<String>,
+    pub show_account_names: bool,
+    pub show_extended_boons: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            custom_logs_dir: None,
+            custom_ei_path: None,
+            max_auto_parse_mb: 25,
+            cache_max_entries: 200,
+            cache_max_mb: 100,
+            parse_combat_replay_html: true,
+            dps_report_user_token: None,
+            show_account_names: false,
+            show_extended_boons: false,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                tracing::debug!(path = %path.display(), "config file not found, using defaults");
+                return Ok(Self::default());
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let config = serde_json::from_str(&content)?;
+        Ok(config)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn defaults_match_expected_values() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.custom_logs_dir, None);
+        assert_eq!(cfg.custom_ei_path, None);
+        assert_eq!(cfg.max_auto_parse_mb, 25);
+        assert_eq!(cfg.cache_max_entries, 200);
+        assert_eq!(cfg.cache_max_mb, 100);
+        assert!(cfg.parse_combat_replay_html);
+        assert_eq!(cfg.dps_report_user_token, None);
+        assert!(!cfg.show_account_names);
+        assert!(!cfg.show_extended_boons);
+    }
+
+    #[test]
+    fn partial_and_unknown_fields_are_forward_compatible() {
+        let raw = r#"{ "max_auto_parse_mb": 40, "future_setting": true }"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.max_auto_parse_mb, 40);
+        assert_eq!(cfg.cache_max_entries, 200);
+        assert!(cfg.parse_combat_replay_html);
+    }
+
+    #[test]
+    fn missing_file_returns_default_config() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("missing.json");
+        let cfg = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(cfg, AppConfig::default());
+    }
+
+    #[test]
+    fn round_trip_save_and_load_creates_parent_dirs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested/dir/config.json");
+        let expected = AppConfig {
+            custom_logs_dir: Some(PathBuf::from("/tmp/cbtlogs")),
+            max_auto_parse_mb: 50,
+            show_account_names: true,
+            ..AppConfig::default()
+        };
+
+        expected.save_to_path(&path).unwrap();
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded, expected);
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "mistlog-addon"
+description = "In-game Guild Wars 2 combat log viewer with Elite Insights parity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+mistlog-core.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+nexus.workspace = true
