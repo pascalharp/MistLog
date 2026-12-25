@@ -33,9 +33,6 @@ pub enum MistLogError {
     #[error("SHA256 digest mismatch (expected {expected}, got {actual})")]
     DigestMismatch { expected: String, actual: String },
 
-    #[error("GW2EICLI is not installed")]
-    EiNotInstalled,
-
     #[error("Release asset not found: {0}")]
     EiReleaseAssetMissing(String),
 
@@ -51,6 +48,9 @@ pub enum MistLogError {
 
     #[error("Cache serialization error: {0}")]
     CacheCodec(String),
+
+    #[error("Background task failed: {0}")]
+    TaskJoin(String),
 
     #[error("Operation cancelled")]
     Cancelled,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::DEFAULT_EI_MEMORY_LIMIT_MB;
-use crate::error::Result;
+use crate::error::{MistLogError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,7 +47,7 @@ impl AppConfig {
                 tracing::debug!(path = %path.display(), "config file not found, using defaults");
                 return Ok(Self::default());
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(MistLogError::io_path(path, err)),
         };
 
         let config = serde_json::from_str(&content)?;
@@ -58,11 +58,11 @@ impl AppConfig {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|err| MistLogError::io_path(parent, err))?;
         }
 
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+        fs::write(path, json).map_err(|err| MistLogError::io_path(path, err))?;
         Ok(())
     }
 }

@@ -1,8 +1,9 @@
 use std::fmt::Write as _;
 use std::io::{Cursor, Write};
+use std::path::PathBuf;
 
 use mistlog_core::constants::{EI_DOTNET_DLL, EI_VERSION_FILE, EI_WINDOWS_EXE};
-use mistlog_core::{AppConfig, EiManager, MistLogError};
+use mistlog_core::{AppConfig, EiManager, EiReleaseInfo, MistLogError};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +36,14 @@ fn build_zip(
         writer.finish()?;
     }
     Ok(cursor.into_inner())
+}
+
+fn no_proxy_manager(
+    ei_dir: PathBuf,
+    api_base_url: &str,
+) -> std::result::Result<EiManager, reqwest::Error> {
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    Ok(EiManager::with_client(ei_dir, api_base_url, http))
 }
 
 #[tokio::test]
@@ -72,7 +81,7 @@ async fn checks_latest_release_verifies_sha256_and_extracts_atomically() {
 
     let dir = tempdir().unwrap();
     let ei_dir = dir.path().join("ei");
-    let mgr = EiManager::with_api_base_url(ei_dir.clone(), &server.uri()).unwrap();
+    let mgr = no_proxy_manager(ei_dir.clone(), &server.uri()).unwrap();
 
     let release = mgr
         .check_latest_release(CancellationToken::new())
@@ -97,6 +106,59 @@ async fn checks_latest_release_verifies_sha256_and_extracts_atomically() {
 }
 
 #[tokio::test]
+async fn failed_update_preserves_existing_install_and_valid_update_replaces_it() {
+    let server = MockServer::start().await;
+    let good_zip = build_zip(&[(EI_DOTNET_DLL, b"v2-dll"), (EI_WINDOWS_EXE, b"v2-exe")]).unwrap();
+    let good_digest = sha256_hex(&good_zip);
+
+    Mock::given(method("GET"))
+        .and(path("/download/GW2EICLI.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(good_zip))
+        .mount(&server)
+        .await;
+
+    let dir = tempdir().unwrap();
+    let ei_dir = dir.path().join("ei");
+    std::fs::create_dir_all(&ei_dir).unwrap();
+    std::fs::write(ei_dir.join(EI_VERSION_FILE), "v3.33.0.0\n").unwrap();
+    std::fs::write(ei_dir.join(EI_DOTNET_DLL), b"v1-dll").unwrap();
+
+    let mgr = no_proxy_manager(ei_dir.clone(), &server.uri()).unwrap();
+
+    let bad_release = EiReleaseInfo {
+        tag_name: "v3.34.1.0".to_owned(),
+        asset_url: format!("{}/download/GW2EICLI.zip", server.uri()),
+        asset_size: 64,
+        sha256_digest: Some("f".repeat(64)),
+    };
+    assert!(matches!(
+        mgr.install_or_update(&bad_release, CancellationToken::new())
+            .await,
+        Err(MistLogError::DigestMismatch { .. })
+    ));
+    assert_eq!(mgr.installed_version().as_deref(), Some("v3.33.0.0"));
+    assert_eq!(
+        std::fs::read(ei_dir.join(EI_DOTNET_DLL)).unwrap(),
+        b"v1-dll"
+    );
+
+    let good_release = EiReleaseInfo {
+        sha256_digest: Some(good_digest),
+        ..bad_release
+    };
+    mgr.install_or_update(&good_release, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(mgr.installed_version().as_deref(), Some("v3.34.1.0"));
+    assert_eq!(
+        std::fs::read(ei_dir.join(EI_DOTNET_DLL)).unwrap(),
+        b"v2-dll"
+    );
+    assert!(!dir.path().join("ei.backup").exists());
+    assert!(!dir.path().join("ei.staging").exists());
+}
+
+#[tokio::test]
 async fn rejects_sha256_digest_mismatch() {
     let server = MockServer::start().await;
     let zip_bytes = build_zip(&[(EI_DOTNET_DLL, b"tampered")]).unwrap();
@@ -109,9 +171,9 @@ async fn rejects_sha256_digest_mismatch() {
 
     let dir = tempdir().unwrap();
     let ei_dir = dir.path().join("ei");
-    let mgr = EiManager::with_api_base_url(ei_dir.clone(), &server.uri()).unwrap();
+    let mgr = no_proxy_manager(ei_dir.clone(), &server.uri()).unwrap();
 
-    let release = mistlog_core::EiReleaseInfo {
+    let release = EiReleaseInfo {
         tag_name: "v3.34.1.0".to_owned(),
         asset_url: format!("{}/download/GW2EICLI.zip", server.uri()),
         asset_size: 100,
@@ -139,9 +201,9 @@ async fn rejects_zip_slip_archive_entries() {
 
     let dir = tempdir().unwrap();
     let ei_dir = dir.path().join("ei");
-    let mgr = EiManager::with_api_base_url(ei_dir.clone(), &server.uri()).unwrap();
+    let mgr = no_proxy_manager(ei_dir.clone(), &server.uri()).unwrap();
 
-    let release = mistlog_core::EiReleaseInfo {
+    let release = EiReleaseInfo {
         tag_name: "v3.34.1.0".to_owned(),
         asset_url: format!("{}/download/GW2EICLI.zip", server.uri()),
         asset_size: 100,
@@ -170,7 +232,7 @@ async fn reports_missing_asset_and_http_errors() {
         .await;
 
     let dir = tempdir().unwrap();
-    let mgr = EiManager::with_api_base_url(dir.path().join("ei"), &server.uri()).unwrap();
+    let mgr = no_proxy_manager(dir.path().join("ei"), &server.uri()).unwrap();
     let err = mgr
         .check_latest_release(CancellationToken::new())
         .await
@@ -181,7 +243,7 @@ async fn reports_missing_asset_and_http_errors() {
 #[tokio::test]
 async fn returns_cancelled_when_token_is_already_cancelled() {
     let dir = tempdir().unwrap();
-    let mgr = EiManager::with_api_base_url(dir.path().join("ei"), "http://127.0.0.1:1").unwrap();
+    let mgr = no_proxy_manager(dir.path().join("ei"), "http://127.0.0.1:1").unwrap();
     let token = CancellationToken::new();
     token.cancel();
 

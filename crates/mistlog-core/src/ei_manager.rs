@@ -30,6 +30,9 @@ pub enum EiRuntimeStatus {
         details: String,
         install_hint: String,
     },
+    LaunchFailed {
+        details: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,13 +75,18 @@ impl EiManager {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .build()?;
 
-        Ok(Self {
+        Ok(Self::with_client(ei_dir, api_base_url, http))
+    }
+
+    pub fn with_client(ei_dir: PathBuf, api_base_url: &str, http: reqwest::Client) -> Self {
+        Self {
             ei_dir,
             http,
             api_base_url: api_base_url.trim_end_matches('/').to_owned(),
-        })
+        }
     }
 
     pub fn ei_dir(&self) -> &Path {
@@ -145,7 +153,7 @@ impl EiManager {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|err| MistLogError::io_path(parent, err))?;
 
         let dir_name = self
             .ei_dir
@@ -177,43 +185,31 @@ impl EiManager {
             });
         }
 
-        if staging_dir.exists() {
-            let _ = fs::remove_dir_all(&staging_dir);
-        }
-
-        let zip_path_for_task = download_path.clone();
-        let staging_for_task = staging_dir.clone();
+        let ei_dir = self.ei_dir.clone();
         let tag_for_task = release.tag_name.clone();
-        let extract_res = tokio::task::spawn_blocking(move || {
-            extract_zip_safely(&zip_path_for_task, &staging_for_task)?;
-            fs::write(
-                staging_for_task.join(EI_VERSION_FILE),
-                format!("{tag_for_task}\n"),
-            )?;
-            Ok::<(), MistLogError>(())
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if staging_dir.exists() {
+                fs::remove_dir_all(&staging_dir)
+                    .map_err(|err| MistLogError::io_path(&staging_dir, err))?;
+            }
+
+            let install_res = (|| -> Result<()> {
+                extract_zip_safely(&download_path, &staging_dir)?;
+                let version_path = staging_dir.join(EI_VERSION_FILE);
+                fs::write(&version_path, format!("{tag_for_task}\n"))
+                    .map_err(|err| MistLogError::io_path(&version_path, err))?;
+                swap_directories(&staging_dir, &ei_dir, &backup_dir)?;
+                Ok(())
+            })();
+
+            let _ = fs::remove_file(&download_path);
+            if install_res.is_err() {
+                let _ = fs::remove_dir_all(&staging_dir);
+            }
+            install_res
         })
-        .await;
-
-        let _ = fs::remove_file(&download_path);
-
-        match extract_res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(err);
-            }
-            Err(join_err) => {
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(MistLogError::Zip(format!(
-                    "extraction task failed: {join_err}"
-                )));
-            }
-        }
-
-        if let Err(err) = swap_directories(&staging_dir, &self.ei_dir, &backup_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(err);
-        }
+        .await
+        .map_err(|err| MistLogError::TaskJoin(err.to_string()))??;
 
         Ok(default_executable_path(&self.ei_dir))
     }
@@ -232,21 +228,7 @@ impl EiManager {
 
         let output = match cmd.output().await {
             Ok(output) => output,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return EiRuntimeStatus::DotNetMissing {
-                    details: format!(
-                        "failed to launch runtime for {}: {err}",
-                        executable.display()
-                    ),
-                    install_hint: DOTNET_INSTALL_HINT.to_owned(),
-                };
-            }
-            Err(err) => {
-                return EiRuntimeStatus::DotNetMissing {
-                    details: format!("failed to execute {}: {err}", executable.display()),
-                    install_hint: DOTNET_INSTALL_HINT.to_owned(),
-                };
-            }
+            Err(err) => return classify_spawn_error(&executable, &err),
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -266,24 +248,19 @@ impl EiManager {
         }
 
         let combined = format!("{stdout}\n{stderr}");
-        let lower = combined.to_ascii_lowercase();
-        let details = if lower.contains(".net")
-            || lower.contains("hostfxr")
-            || lower.contains("microsoft.netcore.app")
-            || lower.contains("10.0")
-        {
-            combined.trim().to_owned()
+        let trimmed = combined.trim();
+        if looks_like_missing_dotnet(trimmed) {
+            EiRuntimeStatus::DotNetMissing {
+                details: trimmed.to_owned(),
+                install_hint: DOTNET_INSTALL_HINT.to_owned(),
+            }
         } else {
-            format!(
-                "GW2EICLI exited with status {:?}: {}",
-                output.status.code(),
-                combined.trim()
-            )
-        };
-
-        EiRuntimeStatus::DotNetMissing {
-            details,
-            install_hint: DOTNET_INSTALL_HINT.to_owned(),
+            EiRuntimeStatus::LaunchFailed {
+                details: format!(
+                    "GW2EICLI exited with status {:?}: {trimmed}",
+                    output.status.code()
+                ),
+            }
         }
     }
 
@@ -298,7 +275,9 @@ impl EiManager {
             res = self.http.get(url).send() => res?.error_for_status()?,
         };
 
-        let mut file = tokio::fs::File::create(dest).await?;
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|err| MistLogError::io_path(dest, err))?;
         let mut hasher = Sha256::new();
 
         loop {
@@ -310,12 +289,44 @@ impl EiManager {
                 break;
             };
             hasher.update(&bytes);
-            file.write_all(&bytes).await?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|err| MistLogError::io_path(dest, err))?;
         }
 
-        file.flush().await?;
+        file.flush()
+            .await
+            .map_err(|err| MistLogError::io_path(dest, err))?;
         Ok(bytes_to_lower_hex(&hasher.finalize()))
     }
+}
+
+fn classify_spawn_error(executable: &Path, err: &io::Error) -> EiRuntimeStatus {
+    let is_missing_dotnet_host = !cfg!(windows)
+        && err.kind() == io::ErrorKind::NotFound
+        && executable
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+
+    if is_missing_dotnet_host {
+        EiRuntimeStatus::DotNetMissing {
+            details: format!("dotnet host not found for {}: {err}", executable.display()),
+            install_hint: DOTNET_INSTALL_HINT.to_owned(),
+        }
+    } else {
+        EiRuntimeStatus::LaunchFailed {
+            details: format!("failed to execute {}: {err}", executable.display()),
+        }
+    }
+}
+
+fn looks_like_missing_dotnet(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains(".net")
+        || lower.contains("hostfxr")
+        || lower.contains("microsoft.netcore.app")
+        || lower.contains("dotnet")
+        || lower.contains("10.0")
 }
 
 pub(crate) fn default_executable_path(ei_dir: &Path) -> PathBuf {
@@ -360,8 +371,8 @@ fn bytes_to_lower_hex(bytes: &[u8]) -> String {
 }
 
 fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
-    fs::create_dir_all(dest_dir)?;
-    let file = fs::File::open(zip_path)?;
+    fs::create_dir_all(dest_dir).map_err(|err| MistLogError::io_path(dest_dir, err))?;
+    let file = fs::File::open(zip_path).map_err(|err| MistLogError::io_path(zip_path, err))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| MistLogError::Zip(format!("failed to open archive: {err}")))?;
 
@@ -380,16 +391,17 @@ fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
 
         let out_path = dest_dir.join(relative);
         if entry.is_dir() {
-            fs::create_dir_all(&out_path)?;
+            fs::create_dir_all(&out_path).map_err(|err| MistLogError::io_path(&out_path, err))?;
             continue;
         }
 
         if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|err| MistLogError::io_path(parent, err))?;
         }
 
-        let mut out_file = fs::File::create(&out_path)?;
-        io::copy(&mut entry, &mut out_file)?;
+        let mut out_file =
+            fs::File::create(&out_path).map_err(|err| MistLogError::io_path(&out_path, err))?;
+        io::copy(&mut entry, &mut out_file).map_err(|err| MistLogError::io_path(&out_path, err))?;
     }
 
     Ok(())
@@ -397,19 +409,19 @@ fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
 
 fn swap_directories(staging: &Path, target: &Path, backup: &Path) -> Result<()> {
     if backup.exists() {
-        fs::remove_dir_all(backup)?;
+        fs::remove_dir_all(backup).map_err(|err| MistLogError::io_path(backup, err))?;
     }
 
     let had_existing = target.exists();
     if had_existing {
-        fs::rename(target, backup)?;
+        fs::rename(target, backup).map_err(|err| MistLogError::io_path(target, err))?;
     }
 
     if let Err(err) = fs::rename(staging, target) {
         if had_existing {
             let _ = fs::rename(backup, target);
         }
-        return Err(err.into());
+        return Err(MistLogError::io_path(target, err));
     }
 
     if had_existing {
@@ -458,5 +470,88 @@ mod tests {
         assert_eq!(resolved, base.join(crate::constants::EI_WINDOWS_EXE));
         #[cfg(not(windows))]
         assert_eq!(resolved, base.join(crate::constants::EI_DOTNET_DLL));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_health_covers_not_installed_ready_dotnet_missing_and_launch_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ei_dir = dir.path().join("ei");
+        fs::create_dir_all(&ei_dir).unwrap();
+        let mgr = EiManager::new(ei_dir.clone()).unwrap();
+
+        assert_eq!(
+            mgr.probe_health(&AppConfig::default()).await,
+            EiRuntimeStatus::NotInstalled
+        );
+
+        // Ready via stdout `v*` line
+        let v_bin = dir.path().join("v-ei");
+        fs::write(&v_bin, "#!/bin/sh\necho 'v3.35.0.0'\n").unwrap();
+        fs::set_permissions(&v_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let v_cfg = AppConfig {
+            custom_ei_path: Some(v_bin.clone()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            mgr.probe_health(&v_cfg).await,
+            EiRuntimeStatus::Ready {
+                executable: v_bin,
+                version: Some("v3.35.0.0".to_owned())
+            }
+        );
+
+        // Ready via version.txt fallback when stdout has no `v*` line
+        fs::write(ei_dir.join(EI_VERSION_FILE), "v3.34.1.0\n").unwrap();
+        let ok_bin = dir.path().join("ok-ei");
+        fs::write(&ok_bin, "#!/bin/sh\necho 'GW2EICLI ready'\n").unwrap();
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_cfg = AppConfig {
+            custom_ei_path: Some(ok_bin.clone()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            mgr.probe_health(&ok_cfg).await,
+            EiRuntimeStatus::Ready {
+                executable: ok_bin,
+                version: Some("v3.34.1.0".to_owned())
+            }
+        );
+
+        // Non-zero hostfxr error -> DotNetMissing
+        let dotnet_bin = dir.path().join("missing-dotnet");
+        fs::write(
+            &dotnet_bin,
+            "#!/bin/sh\necho 'Failed to load hostfxr for .NET 10.0' >&2\nexit 150\n",
+        )
+        .unwrap();
+        fs::set_permissions(&dotnet_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let dotnet_cfg = AppConfig {
+            custom_ei_path: Some(dotnet_bin),
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            mgr.probe_health(&dotnet_cfg).await,
+            EiRuntimeStatus::DotNetMissing { details, .. } if details.contains("hostfxr")
+        ));
+
+        // Non-.NET failure -> LaunchFailed
+        let crash_bin = dir.path().join("crash-ei");
+        fs::write(
+            &crash_bin,
+            "#!/bin/sh\necho 'corrupt binary' >&2\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(&crash_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let crash_cfg = AppConfig {
+            custom_ei_path: Some(crash_bin),
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            mgr.probe_health(&crash_cfg).await,
+            EiRuntimeStatus::LaunchFailed { details } if details.contains("corrupt binary")
+        ));
     }
 }

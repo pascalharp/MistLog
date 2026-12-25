@@ -14,7 +14,7 @@ use crate::ei_schema::{
     BuffDesc, JsonBuffsUptime, JsonDeathRecapItem, JsonLog, JsonNpc, JsonPhase, JsonPlayer,
     SkillDesc,
 };
-use crate::error::Result;
+use crate::error::{MistLogError, Result};
 use crate::model::{
     CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, EncounterMeta,
     EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
@@ -25,7 +25,7 @@ use crate::parser::LogParser;
 /// Streams and deserializes a raw `GW2EIJSON` file using `BufReader`, then normalizes it into
 /// a lean [`CompactReport`].
 pub fn parse_and_normalize_file(json_path: &Path) -> Result<CompactReport> {
-    let file = File::open(json_path)?;
+    let file = File::open(json_path).map_err(|err| MistLogError::io_path(json_path, err))?;
     let reader = BufReader::new(file);
     let log: JsonLog = serde_json::from_reader(reader)?;
     Ok(normalize_json_log(&log))
@@ -42,9 +42,7 @@ pub async fn parse_log_to_compact(
     let json_path = raw.json_path.clone();
     let report = tokio::task::spawn_blocking(move || parse_and_normalize_file(&json_path))
         .await
-        .map_err(|err| {
-            crate::error::MistLogError::Config(format!("normalize task panicked: {err}"))
-        })??;
+        .map_err(|err| MistLogError::TaskJoin(err.to_string()))??;
     drop(raw);
     Ok(report)
 }

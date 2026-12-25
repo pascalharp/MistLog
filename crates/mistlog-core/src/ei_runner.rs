@@ -133,7 +133,7 @@ impl EiRunner {
         parse_combat_replay: bool,
         cancel: CancellationToken,
     ) -> Result<PathBuf> {
-        fs::create_dir_all(out_dir)?;
+        fs::create_dir_all(out_dir).map_err(|err| MistLogError::io_path(out_dir, err))?;
         let conf_dir = self.create_temp_dir()?;
         let conf_path = conf_dir.join("local_html.conf");
         let conf_text = render_conf(&EiConfMode::LocalHtml {
@@ -141,7 +141,7 @@ impl EiRunner {
             parse_combat_replay,
             memory_limit_mb: self.memory_limit_mb,
         });
-        fs::write(&conf_path, conf_text)?;
+        fs::write(&conf_path, conf_text).map_err(|err| MistLogError::io_path(&conf_path, err))?;
 
         let result = self
             .run_once(log_path, &conf_path, out_dir, "html", cancel)
@@ -155,7 +155,7 @@ impl EiRunner {
         let dir = self
             .work_root
             .join(format!("run-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).map_err(|err| MistLogError::io_path(&dir, err))?;
         Ok(dir)
     }
 
@@ -250,7 +250,7 @@ impl LogParser for EiRunner {
 
             if let Err(err) = fs::write(&conf_path, conf_text) {
                 let _ = fs::remove_dir_all(&temp_dir);
-                return Err(err.into());
+                return Err(MistLogError::io_path(&conf_path, err));
             }
 
             let artifacts = match self
@@ -416,23 +416,84 @@ printf 'Processed - {"fileName":"%s","parsed":true,"reason":"NotApplicable","sta
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn runner_cancels_in_flight_subprocess() {
+    async fn runner_maps_parsed_false_and_missing_output_and_cleans_work_dir() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
 
         let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let log_file = dir.path().join("bad.zevtc");
+        fs::write(&log_file, b"stub").unwrap();
+
+        // Exit 0 with `"parsed": false` -> EiProcessFailed
+        let fail_cli = dir.path().join("fail-ei.sh");
+        fs::write(
+            &fail_cli,
+            "#!/bin/sh\nprintf 'Processed - {\"fileName\":\"bad.zevtc\",\"parsed\":false,\"reason\":\"FileContent\",\"status\":\"Too short\",\"generatedFiles\":[],\"elapsed\":5}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = EiRunner::new(fail_cli, work_dir.clone(), 2048);
+        let err = runner
+            .parse_to_raw_json(&log_file, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MistLogError::EiProcessFailed {
+                ref reason,
+                ref stderr,
+                ..
+            } if reason == "FileContent" && stderr == "Too short"
+        ));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+
+        // Exit 0 with `"parsed": true` but no file emitted -> EiOutputMissing
+        let empty_cli = dir.path().join("empty-ei.sh");
+        fs::write(
+            &empty_cli,
+            "#!/bin/sh\nprintf 'Processed - {\"fileName\":\"bad.zevtc\",\"parsed\":true,\"reason\":\"NotApplicable\",\"status\":\"OK\",\"generatedFiles\":[],\"elapsed\":5}\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&empty_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner2 = EiRunner::new(empty_cli, work_dir.clone(), 2048);
+        let err2 = runner2
+            .parse_to_raw_json(&log_file, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, MistLogError::EiOutputMissing(_)));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_cancels_in_flight_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
         let slow_cli = dir.path().join("slow-ei.sh");
-        fs::write(&slow_cli, "#!/bin/sh\nsleep 30\n").unwrap();
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nexec sleep 30\n",
+            ready_file.display()
+        );
+        fs::write(&slow_cli, script).unwrap();
         fs::set_permissions(&slow_cli, fs::Permissions::from_mode(0o755)).unwrap();
 
         let log_file = dir.path().join("sample.zevtc");
         fs::write(&log_file, b"stub").unwrap();
 
-        let runner = EiRunner::new(slow_cli, dir.path().join("work"), 2048);
+        let work_dir = dir.path().join("work");
+        let runner = EiRunner::new(slow_cli, work_dir.clone(), 2048);
         let token = CancellationToken::new();
         let cancel_clone = token.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_file.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             cancel_clone.cancel();
         });
 
@@ -441,5 +502,6 @@ printf 'Processed - {"fileName":"%s","parsed":true,"reason":"NotApplicable","sta
             .await
             .unwrap_err();
         assert!(matches!(err, MistLogError::Cancelled));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
     }
 }

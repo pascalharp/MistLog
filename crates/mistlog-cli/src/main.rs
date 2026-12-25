@@ -134,6 +134,9 @@ async fn run_ei_status(ei_dir: PathBuf) -> Result<()> {
         } => {
             println!("GW2EICLI DotNetMissing: {details}\nHint: {install_hint}");
         }
+        EiRuntimeStatus::LaunchFailed { details } => {
+            println!("GW2EICLI LaunchFailed: {details}");
+        }
     }
     Ok(())
 }

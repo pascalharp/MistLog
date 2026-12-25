@@ -9,7 +9,7 @@ use crate::error::Result;
 
 /// Raw JSON output emitted by a parser backend for one combat log.
 /// When dropped, the temporary output directory (and raw 5-30 MB JSON file) is deleted
-/// automatically unless converted via [`Self::into_persisted_path`].
+/// automatically.
 #[derive(Debug)]
 pub struct RawJsonOutput {
     pub json_path: PathBuf,
@@ -31,11 +31,6 @@ impl RawJsonOutput {
             status,
             temp_dir: Some(temp_dir),
         }
-    }
-
-    pub fn into_persisted_path(mut self) -> PathBuf {
-        self.temp_dir = None;
-        self.json_path.clone()
     }
 }
 
