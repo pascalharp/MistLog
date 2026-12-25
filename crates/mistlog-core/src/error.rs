@@ -42,6 +42,9 @@ pub enum MistLogError {
     #[error("Expected GW2EICLI output file not found in {0}")]
     EiOutputMissing(PathBuf),
 
+    #[error("Cache serialization error: {0}")]
+    CacheCodec(String),
+
     #[error("Operation cancelled")]
     Cancelled,
 }

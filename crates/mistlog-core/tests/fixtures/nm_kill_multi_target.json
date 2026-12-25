@@ -1,0 +1,203 @@
+{
+  "name": "Vale Guardian",
+  "fightName": "Vale Guardian (Legacy)",
+  "triggerID": 15438,
+  "eiLogID": 131328,
+  "isCM": false,
+  "isLegendaryCM": false,
+  "success": true,
+  "targetless": false,
+  "durationMS": 180000,
+  "timeStartStd": "2026-12-25 20:00:00 +01:00",
+  "timeEndStd": "2026-12-25 20:03:00 +01:00",
+  "arcVersion": "EVTC20261201",
+  "eliteInsightsVersion": "3.34.1.0",
+  "recordedBy": "Alpha",
+  "recordedAccountBy": "TesterOne.1001",
+  "phases": [
+    {
+      "start": 0,
+      "end": 180000,
+      "name": "Full Fight",
+      "breakbarPhase": false,
+      "phaseType": "Encounter",
+      "targetPriorities": {
+        "0": "MAIN",
+        "1": "BLOCKING",
+        "2": "NONBLOCKING",
+        "3": "MAIN"
+      },
+      "targets": [0, 1, 2, 3]
+    },
+    {
+      "start": 0,
+      "end": 60000,
+      "name": "Phase 1",
+      "breakbarPhase": false,
+      "phaseType": "SubPhase",
+      "targets": [0, 3]
+    }
+  ],
+  "targets": [
+    {
+      "id": 15438,
+      "name": "Vale Guardian",
+      "isFake": false,
+      "totalHealth": 22021440,
+      "finalHealth": 0,
+      "healthPercentBurned": 100.0,
+      "healthPercents": [
+        [0, 100.0],
+        [1000, 99.0],
+        [2000, 97.5],
+        [180000, 0.0]
+      ]
+    },
+    {
+      "id": 15433,
+      "name": "Red Guardian",
+      "isFake": false,
+      "totalHealth": 2000000,
+      "finalHealth": 0,
+      "healthPercentBurned": 100.0,
+      "healthPercents": []
+    },
+    {
+      "id": 15420,
+      "name": "Seeker",
+      "isFake": false,
+      "totalHealth": 500000,
+      "finalHealth": 250000,
+      "healthPercentBurned": 50.0,
+      "healthPercents": []
+    },
+    {
+      "id": -1,
+      "name": "Fake Helper Target",
+      "isFake": true,
+      "totalHealth": 100,
+      "finalHealth": 0,
+      "healthPercentBurned": 100.0,
+      "healthPercents": []
+    }
+  ],
+  "players": [
+    {
+      "name": "Alpha",
+      "account": "TesterOne.1001",
+      "group": 1,
+      "profession": "Firebrand",
+      "friendlyNPC": false,
+      "notInSquad": false,
+      "activeTimes": [175000, 60000],
+      "dpsAll": [
+        { "dps": 28000, "damage": 5040000, "powerDps": 10000, "condiDps": 18000, "breakbarDamage": 450.5 },
+        { "dps": 30000, "damage": 1800000, "powerDps": 11000, "condiDps": 19000, "breakbarDamage": 120.0 }
+      ],
+      "dpsTargets": [
+        [
+          { "dps": 20000, "damage": 3600000, "powerDps": 7000, "condiDps": 13000, "breakbarDamage": 300.0 },
+          { "dps": 25000, "damage": 1500000, "powerDps": 9000, "condiDps": 16000, "breakbarDamage": 100.0 }
+        ],
+        [
+          { "dps": 4000, "damage": 720000, "powerDps": 1500, "condiDps": 2500, "breakbarDamage": 50.5 },
+          { "dps": 0, "damage": 0, "powerDps": 0, "condiDps": 0, "breakbarDamage": 0.0 }
+        ],
+        [
+          { "dps": 3000, "damage": 540000, "powerDps": 1000, "condiDps": 2000, "breakbarDamage": 20.0 },
+          { "dps": 0, "damage": 0, "powerDps": 0, "condiDps": 0, "breakbarDamage": 0.0 }
+        ],
+        [
+          { "dps": 9999, "damage": 999999, "powerDps": 9999, "condiDps": 0, "breakbarDamage": 99.0 },
+          { "dps": 9999, "damage": 999999, "powerDps": 9999, "condiDps": 0, "breakbarDamage": 99.0 }
+        ]
+      ],
+      "defenses": [
+        { "damageTaken": 24000, "downCount": 1, "deadCount": 0 },
+        { "damageTaken": 6000, "downCount": 0, "deadCount": 0 }
+      ],
+      "buffUptimes": [
+        { "id": 1187, "buffData": [{ "uptime": 92.5 }, { "uptime": 95.0 }] },
+        { "id": 30328, "buffData": [{ "uptime": 88.0 }, { "uptime": 90.0 }] },
+        { "id": 740, "buffData": [{ "uptime": 23.4 }, { "uptime": 24.1 }] },
+        { "id": 725, "buffData": [{ "uptime": 96.0 }, { "uptime": 99.0 }] },
+        { "id": 717, "buffData": [{ "uptime": 80.0 }, { "uptime": 85.0 }] },
+        { "id": 1122, "buffData": [{ "uptime": 1.2 }, { "uptime": 1.5 }] },
+        { "id": 743, "buffData": [{ "uptime": 25.0 }, { "uptime": 30.0 }] }
+      ],
+      "buffUptimesActive": [
+        { "id": 1187, "buffData": [{ "uptime": 98.5 }, { "uptime": 95.0 }] },
+        { "id": 30328, "buffData": [{ "uptime": 94.0 }, { "uptime": 90.0 }] },
+        { "id": 740, "buffData": [{ "uptime": 24.8 }, { "uptime": 24.1 }] },
+        { "id": 725, "buffData": [{ "uptime": 99.5 }, { "uptime": 99.0 }] }
+      ],
+      "targetDamage1S": [
+        [[0, 20000, 45000, 75000]],
+        [[0, 5000, 10000, 15000]],
+        [[0, 99999, 99999, 99999]],
+        [[0, 88888, 88888, 88888]]
+      ],
+      "damage1S": [[0, 30000, 65000, 100000]]
+    },
+    {
+      "name": "Beta",
+      "account": "TesterTwo.1002",
+      "group": 1,
+      "profession": "Scourge",
+      "friendlyNPC": false,
+      "notInSquad": false,
+      "activeTimes": [180000, 60000],
+      "dpsAll": [
+        { "dps": 19000, "damage": 3420000, "powerDps": 4000, "condiDps": 15000, "breakbarDamage": 180.0 },
+        { "dps": 21000, "damage": 1260000, "powerDps": 5000, "condiDps": 16000, "breakbarDamage": 60.0 }
+      ],
+      "dpsTargets": [
+        [
+          { "dps": 15000, "damage": 2700000, "powerDps": 3000, "condiDps": 12000, "breakbarDamage": 150.0 },
+          { "dps": 18000, "damage": 1080000, "powerDps": 4000, "condiDps": 14000, "breakbarDamage": 50.0 }
+        ],
+        [
+          { "dps": 2000, "damage": 360000, "powerDps": 500, "condiDps": 1500, "breakbarDamage": 10.0 },
+          { "dps": 0, "damage": 0, "powerDps": 0, "condiDps": 0, "breakbarDamage": 0.0 }
+        ]
+      ],
+      "defenses": [
+        { "damageTaken": 12000, "downCount": 0, "deadCount": 0 },
+        { "damageTaken": 4000, "downCount": 0, "deadCount": 0 }
+      ],
+      "buffUptimes": [
+        { "id": 1187, "buffData": [{ "uptime": 90.0 }, { "uptime": 92.0 }] }
+      ],
+      "buffUptimesActive": [
+        { "id": 1187, "buffData": [{ "uptime": 90.0 }, { "uptime": 92.0 }] }
+      ],
+      "targetDamage1S": [
+        [[0, 15000, 30000, 48000]],
+        [[0, 2000, 4000, 6000]]
+      ],
+      "damage1S": [[0, 20000, 40000, 60000]]
+    },
+    {
+      "name": "Bystander",
+      "account": "Outsider.9999",
+      "group": 0,
+      "profession": "Guardian",
+      "friendlyNPC": false,
+      "notInSquad": true
+    }
+  ],
+  "mechanics": [
+    {
+      "name": "Blue TP",
+      "fullName": "Distributed Blue Teleport",
+      "description": "Teleported by a blue circle",
+      "severity": "Sev2",
+      "mechanicsData": [
+        { "time": 12345, "actor": "Alpha" },
+        { "time": 45678, "actor": "Beta" }
+      ]
+    }
+  ],
+  "skillMap": {},
+  "buffMap": {}
+}

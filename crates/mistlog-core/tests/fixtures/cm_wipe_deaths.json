@@ -1,0 +1,111 @@
+{
+  "fightName": "Dhuum",
+  "triggerID": 19450,
+  "eiEncounterID": 131345,
+  "isCM": true,
+  "isLegendaryCM": false,
+  "success": false,
+  "targetless": false,
+  "durationMS": 95000,
+  "timeStartStd": "2026-12-25 21:10:00 +01:00",
+  "arcVersion": "EVTC20261201",
+  "eliteInsightsVersion": "3.34.1.0",
+  "recordedBy": "Gamma",
+  "phases": [
+    {
+      "start": 0,
+      "end": 95000,
+      "name": "Full Fight",
+      "breakbarPhase": false,
+      "targetPriorities": { "0": "MAIN" }
+    }
+  ],
+  "targets": [
+    {
+      "id": 19450,
+      "name": "Dhuum",
+      "isFake": false,
+      "totalHealth": 40000000,
+      "finalHealth": 14000000,
+      "healthPercentBurned": 65.0,
+      "healthPercents": [
+        [0, 100.0],
+        [45000, 82.5],
+        [95000, 35.0]
+      ]
+    }
+  ],
+  "players": [
+    {
+      "name": "Desmina",
+      "account": "NPC.0000",
+      "group": 1,
+      "profession": "Guardian",
+      "friendlyNPC": true,
+      "notInSquad": false
+    },
+    {
+      "name": "Gamma",
+      "account": "TesterThree.1003",
+      "group": 1,
+      "profession": "Mechanist",
+      "friendlyNPC": false,
+      "notInSquad": false,
+      "activeTimes": [80000],
+      "dpsAll": [
+        { "dps": 22000, "damage": 2090000, "powerDps": 18000, "condiDps": 4000, "breakbarDamage": "NaN" }
+      ],
+      "dpsTargets": [
+        [{ "dps": 21000, "damage": 1995000, "powerDps": 17500, "condiDps": 3500, "breakbarDamage": 100.0 }]
+      ],
+      "defenses": [{ "damageTaken": 48000, "downCount": 1, "deadCount": 1 }],
+      "deathRecap": [
+        {
+          "deathTime": 80000,
+          "toDown": [
+            { "id": 47000, "indirectDamage": false, "src": "Dhuum", "damage": 18000, "time": 75500 },
+            { "id": 737, "indirectDamage": true, "src": "Dhuum", "damage": 1200, "time": 76000 }
+          ],
+          "toKill": [
+            { "id": 47001, "indirectDamage": false, "src": "Dhuum", "damage": 99999, "time": 80000 }
+          ]
+        }
+      ],
+      "targetDamage1S": [[[0, 21000, 42000]]]
+    },
+    {
+      "name": "Delta",
+      "account": "TesterFour.1004",
+      "group": 2,
+      "profession": "Chronomancer",
+      "friendlyNPC": false,
+      "notInSquad": false,
+      "activeTimes": [62000],
+      "dpsAll": [
+        { "dps": 15000, "damage": 1425000, "powerDps": 15000, "condiDps": 0, "breakbarDamage": 220.0 }
+      ],
+      "dpsTargets": [
+        [{ "dps": 14500, "damage": 1377500, "powerDps": 14500, "condiDps": 0, "breakbarDamage": 200.0 }]
+      ],
+      "defenses": [{ "damageTaken": 60000, "downCount": 1, "deadCount": 1 }],
+      "deathRecap": [
+        {
+          "deathTime": 62000,
+          "toDown": [
+            { "id": 999999, "indirectDamage": false, "src": "Ender's Echo", "damage": 12000, "time": 61000 }
+          ],
+          "toKill": []
+        }
+      ],
+      "targetDamage1S": [[[0, 14500, 29000]]]
+    }
+  ],
+  "mechanics": null,
+  "skillMap": {
+    "s47000": { "name": "Greater Death Mark", "autoAttack": false },
+    "s47001": { "name": "Soul Split", "autoAttack": false }
+  },
+  "buffMap": {
+    "b737": { "name": "Burning", "stacking": true, "classification": "Condition" }
+  }
+}

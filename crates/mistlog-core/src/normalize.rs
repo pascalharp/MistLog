@@ -1,0 +1,678 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::constants::{
+    BOON_AEGIS, BOON_ALACRITY, BOON_FURY, BOON_MIGHT, BOON_PROTECTION, BOON_QUICKNESS,
+    BOON_REGENERATION, BOON_RESISTANCE, BOON_RESOLUTION, BOON_STABILITY, BOON_SWIFTNESS,
+    BOON_VIGOR,
+};
+use crate::ei_schema::{
+    BuffDesc, JsonBuffsUptime, JsonDeathRecapItem, JsonLog, JsonNpc, JsonPhase, JsonPlayer,
+    SkillDesc,
+};
+use crate::error::Result;
+use crate::model::{
+    CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, EncounterMeta,
+    EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
+    TimelineData,
+};
+use crate::parser::LogParser;
+
+/// Streams and deserializes a raw `GW2EIJSON` file using `BufReader`, then normalizes it into
+/// a lean [`CompactReport`].
+pub fn parse_and_normalize_file(json_path: &Path) -> Result<CompactReport> {
+    let file = File::open(json_path)?;
+    let reader = BufReader::new(file);
+    let log: JsonLog = serde_json::from_reader(reader)?;
+    Ok(normalize_json_log(&log))
+}
+
+/// Runs a [`LogParser`], normalizes the emitted temp JSON on a blocking worker, and immediately
+/// drops [`crate::parser::RawJsonOutput`] so the large temp `.json` file is deleted.
+pub async fn parse_log_to_compact(
+    parser: &dyn LogParser,
+    log_path: &Path,
+    cancel: CancellationToken,
+) -> Result<CompactReport> {
+    let raw = parser.parse_to_raw_json(log_path, cancel).await?;
+    let json_path = raw.json_path.clone();
+    let report = tokio::task::spawn_blocking(move || parse_and_normalize_file(&json_path))
+        .await
+        .map_err(|err| {
+            crate::error::MistLogError::Config(format!("normalize task panicked: {err}"))
+        })??;
+    drop(raw);
+    Ok(report)
+}
+
+/// Converts a deserialized `GW2EIJSON` [`JsonLog`] into `MistLog`'s compact UI domain model.
+pub fn normalize_json_log(log: &JsonLog) -> CompactReport {
+    let included_players = select_included_players(&log.players);
+    let players: Vec<PlayerInfo> = included_players
+        .iter()
+        .map(|(_, p)| PlayerInfo {
+            name: non_empty_or(p.name.as_deref(), "Unknown"),
+            account: non_empty_or(p.account.as_deref(), ""),
+            group: p.group,
+            profession: non_empty_or(p.profession.as_deref(), "Unknown"),
+        })
+        .collect();
+
+    let resolved_targets_per_phase: Vec<Vec<usize>> = log
+        .phases
+        .iter()
+        .map(|phase| resolve_phase_targets(phase, &log.targets))
+        .collect();
+
+    let primary_target_idx = find_primary_target_index(log, resolved_targets_per_phase.first());
+    let primary_target = primary_target_idx.and_then(|idx| log.targets.get(idx));
+
+    let encounter = build_encounter_meta(log, primary_target);
+    let phases = build_phases(log, &included_players, &resolved_targets_per_phase);
+    let mechanics = build_mechanics(log);
+    let deaths = build_deaths(&included_players, &log.skill_map, &log.buff_map);
+    let timeline = build_timeline(
+        log,
+        &included_players,
+        resolved_targets_per_phase.first(),
+        primary_target,
+    );
+
+    CompactReport {
+        schema_version: CACHE_SCHEMA_VERSION,
+        encounter,
+        players,
+        phases,
+        mechanics,
+        deaths,
+        timeline,
+    }
+}
+
+fn select_included_players(players: &[JsonPlayer]) -> Vec<(usize, &JsonPlayer)> {
+    let non_friendly: Vec<(usize, &JsonPlayer)> = players
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.friendly_npc != Some(true))
+        .collect();
+
+    let has_squad_player = non_friendly
+        .iter()
+        .any(|(_, p)| p.not_in_squad != Some(true));
+
+    if has_squad_player {
+        non_friendly
+            .into_iter()
+            .filter(|(_, p)| p.not_in_squad != Some(true))
+            .collect()
+    } else {
+        non_friendly
+    }
+}
+
+fn resolve_phase_targets(phase: &JsonPhase, targets: &[JsonNpc]) -> Vec<usize> {
+    let mut indices = if phase.target_priorities.is_empty() {
+        phase
+            .targets
+            .iter()
+            .copied()
+            .filter(|&idx| targets.get(idx).is_some_and(|t| !t.is_fake))
+            .collect::<Vec<_>>()
+    } else {
+        let prioritized: Vec<usize> = phase
+            .target_priorities
+            .iter()
+            .filter(|(_, priority)| {
+                priority.eq_ignore_ascii_case("MAIN") || priority.eq_ignore_ascii_case("BLOCKING")
+            })
+            .map(|(&idx, _)| idx)
+            .filter(|&idx| idx < targets.len())
+            .collect();
+
+        let non_fake: Vec<usize> = prioritized
+            .iter()
+            .copied()
+            .filter(|&idx| targets.get(idx).is_some_and(|t| !t.is_fake))
+            .collect();
+
+        if non_fake.is_empty() {
+            prioritized
+        } else {
+            non_fake
+        }
+    };
+
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+fn find_primary_target_index(log: &JsonLog, phase0_targets: Option<&Vec<usize>>) -> Option<usize> {
+    if let Some(phase0) = log.phases.first() {
+        let mut main_indices: Vec<usize> = phase0
+            .target_priorities
+            .iter()
+            .filter(|(_, priority)| priority.eq_ignore_ascii_case("MAIN"))
+            .map(|(&idx, _)| idx)
+            .filter(|&idx| log.targets.get(idx).is_some_and(|t| !t.is_fake))
+            .collect();
+        main_indices.sort_unstable();
+        if let Some(&first_main) = main_indices.first() {
+            return Some(first_main);
+        }
+    }
+
+    if let Some(first_phase0) = phase0_targets.and_then(|v| v.first()).copied() {
+        return Some(first_phase0);
+    }
+
+    log.targets.iter().position(|t| !t.is_fake)
+}
+
+fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> EncounterMeta {
+    let name = log
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| log.fight_name.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or("Unknown Encounter")
+        .to_owned();
+
+    let ei_log_id = if log.ei_log_id != 0 {
+        log.ei_log_id
+    } else {
+        log.ei_encounter_id
+    };
+
+    let mode = if log.is_legendary_cm {
+        EncounterMode::LegendaryChallenge
+    } else if log.is_cm {
+        EncounterMode::Challenge
+    } else {
+        EncounterMode::Normal
+    };
+
+    let wipe_hp_percent = if log.success {
+        None
+    } else {
+        primary_target
+            .map(|t| f64_to_f32_finite((100.0 - t.health_percent_burned).clamp(0.0, 100.0)))
+    };
+
+    EncounterMeta {
+        name,
+        trigger_id: log.trigger_id,
+        ei_log_id,
+        mode,
+        success: log.success,
+        targetless: log.targetless,
+        duration_ms: i64_to_u64(log.duration_ms),
+        wipe_hp_percent,
+        primary_target_name: primary_target.and_then(|t| t.name.clone()),
+        time_start_std: log.time_start_std.clone().unwrap_or_default(),
+        arc_version: log.arc_version.clone().unwrap_or_default(),
+        ei_version: log.elite_insights_version.clone().unwrap_or_default(),
+        recorded_by: log.recorded_by.clone().unwrap_or_default(),
+    }
+}
+
+fn build_phases(
+    log: &JsonLog,
+    included_players: &[(usize, &JsonPlayer)],
+    resolved_targets_per_phase: &[Vec<usize>],
+) -> Vec<PhaseSummary> {
+    log.phases
+        .iter()
+        .enumerate()
+        .map(|(phase_idx, phase)| {
+            let target_indices = resolved_targets_per_phase
+                .get(phase_idx)
+                .cloned()
+                .unwrap_or_default();
+
+            let players = included_players
+                .iter()
+                .enumerate()
+                .map(|(player_idx, (_, raw_player))| {
+                    build_player_phase_stats(player_idx, phase_idx, raw_player, &target_indices)
+                })
+                .collect();
+
+            PhaseSummary {
+                name: non_empty_or(phase.name.as_deref(), "Phase"),
+                start_ms: phase.start,
+                end_ms: phase.end,
+                breakbar_phase: phase.breakbar_phase,
+                target_indices,
+                players,
+            }
+        })
+        .collect()
+}
+
+fn build_player_phase_stats(
+    player_index: usize,
+    phase_idx: usize,
+    raw: &JsonPlayer,
+    target_indices: &[usize],
+) -> PlayerPhaseStats {
+    let mut target_dps: i64 = 0;
+    let mut target_damage: i64 = 0;
+    let mut target_power_dps: i64 = 0;
+    let mut target_condi_dps: i64 = 0;
+    let mut target_breakbar: f64 = 0.0;
+
+    for &t_idx in target_indices {
+        if let Some(stats) = raw
+            .dps_targets
+            .get(t_idx)
+            .and_then(|per_phase| per_phase.get(phase_idx))
+        {
+            target_dps = target_dps.saturating_add(stats.dps);
+            target_damage = target_damage.saturating_add(stats.damage);
+            target_power_dps = target_power_dps.saturating_add(stats.power_dps);
+            target_condi_dps = target_condi_dps.saturating_add(stats.condi_dps);
+            target_breakbar += stats.breakbar_damage;
+        }
+    }
+
+    let all = raw.dps_all.get(phase_idx);
+    let def = raw.defenses.get(phase_idx);
+    let active_time_ms = raw.active_times.get(phase_idx).copied().unwrap_or(0);
+
+    PlayerPhaseStats {
+        player_index,
+        target_dps: i64_to_u32(target_dps),
+        target_damage: i64_to_u64(target_damage),
+        target_power_dps: i64_to_u32(target_power_dps),
+        target_condi_dps: i64_to_u32(target_condi_dps),
+        target_breakbar: f64_to_f32_finite(target_breakbar),
+        all_dps: all.map_or(0, |s| i64_to_u32(s.dps)),
+        all_damage: all.map_or(0, |s| i64_to_u64(s.damage)),
+        all_breakbar: all.map_or(0.0, |s| f64_to_f32_finite(s.breakbar_damage)),
+        downs: def.map_or(0, |d| i64_to_u32(d.down_count)),
+        deaths: def.map_or(0, |d| i64_to_u32(d.dead_count)),
+        damage_taken: def.map_or(0, |d| i64_to_u64(d.damage_taken)),
+        active_time_ms: i64_to_u64(active_time_ms),
+        boons_total: extract_core_boons(&raw.buff_uptimes, phase_idx),
+        boons_active: extract_core_boons(&raw.buff_uptimes_active, phase_idx),
+    }
+}
+
+fn extract_core_boons(uptimes: &[JsonBuffsUptime], phase_idx: usize) -> CoreBoons {
+    let mut boons = CoreBoons::default();
+
+    for entry in uptimes {
+        let Some(Some(data)) = entry.buff_data.get(phase_idx) else {
+            continue;
+        };
+        let value = f64_to_f32_finite(data.uptime);
+        let Ok(id) = u64::try_from(entry.id) else {
+            continue;
+        };
+
+        match id {
+            BOON_QUICKNESS => boons.quickness = value,
+            BOON_ALACRITY => boons.alacrity = value,
+            BOON_MIGHT => boons.might = value,
+            BOON_FURY => boons.fury = value,
+            BOON_PROTECTION => boons.protection = value,
+            BOON_STABILITY => boons.stability = value,
+            BOON_AEGIS => boons.aegis = value,
+            BOON_REGENERATION => boons.regeneration = value,
+            BOON_VIGOR => boons.vigor = value,
+            BOON_RESOLUTION => boons.resolution = value,
+            BOON_SWIFTNESS => boons.swiftness = value,
+            BOON_RESISTANCE => boons.resistance = value,
+            _ => {}
+        }
+    }
+
+    boons
+}
+
+fn build_mechanics(log: &JsonLog) -> Vec<MechanicSummary> {
+    log.mechanics
+        .iter()
+        .map(|m| {
+            let name = non_empty_or(m.name.as_deref(), "Mechanic");
+            let full_name = non_empty_or(m.full_name.as_deref(), &name);
+            let hits = m
+                .mechanics_data
+                .iter()
+                .map(|ev| MechanicHit {
+                    time_ms: ev.time,
+                    actor: non_empty_or(ev.actor.as_deref(), "Unknown"),
+                })
+                .collect();
+
+            MechanicSummary {
+                name,
+                full_name,
+                description: m.description.clone().unwrap_or_default(),
+                severity: m.severity.clone().unwrap_or_default(),
+                hits,
+            }
+        })
+        .collect()
+}
+
+fn build_deaths(
+    included_players: &[(usize, &JsonPlayer)],
+    skill_map: &HashMap<String, SkillDesc>,
+    buff_map: &HashMap<String, BuffDesc>,
+) -> Vec<DeathEvent> {
+    let mut events = Vec::new();
+
+    for (player_index, (_, raw)) in included_players.iter().enumerate() {
+        let player_name = non_empty_or(raw.name.as_deref(), "Unknown");
+        let account = raw.account.clone().unwrap_or_default();
+        let profession = non_empty_or(raw.profession.as_deref(), "Unknown");
+
+        for recap in &raw.death_recap {
+            let to_down = recap
+                .to_down
+                .iter()
+                .map(|hit| map_death_hit(hit, recap.death_time, skill_map, buff_map))
+                .collect();
+            let to_kill = recap
+                .to_kill
+                .iter()
+                .map(|hit| map_death_hit(hit, recap.death_time, skill_map, buff_map))
+                .collect();
+
+            events.push(DeathEvent {
+                player_index,
+                player_name: player_name.clone(),
+                account: account.clone(),
+                profession: profession.clone(),
+                death_time_ms: recap.death_time,
+                to_down,
+                to_kill,
+            });
+        }
+    }
+
+    events.sort_by(|a, b| {
+        a.death_time_ms
+            .cmp(&b.death_time_ms)
+            .then_with(|| a.player_index.cmp(&b.player_index))
+    });
+
+    events
+}
+
+fn map_death_hit(
+    hit: &JsonDeathRecapItem,
+    death_time_ms: i64,
+    skill_map: &HashMap<String, SkillDesc>,
+    buff_map: &HashMap<String, BuffDesc>,
+) -> DeathHit {
+    let skill_name = resolve_skill_or_buff_name(hit.id, hit.indirect_damage, skill_map, buff_map);
+    DeathHit {
+        time_ms: hit.time,
+        relative_ms: hit.time.saturating_sub(death_time_ms),
+        skill_id: hit.id,
+        skill_name,
+        indirect: hit.indirect_damage,
+        source: non_empty_or(hit.src.as_deref(), "Unknown"),
+        damage: hit.damage,
+    }
+}
+
+fn resolve_skill_or_buff_name(
+    id: i64,
+    indirect: bool,
+    skill_map: &HashMap<String, SkillDesc>,
+    buff_map: &HashMap<String, BuffDesc>,
+) -> String {
+    let skill_key = format!("s{id}");
+    let buff_key = format!("b{id}");
+
+    let lookup_skill = || {
+        skill_map
+            .get(&skill_key)
+            .and_then(|s| s.name.as_deref())
+            .filter(|s| !s.is_empty())
+    };
+    let lookup_buff = || {
+        buff_map
+            .get(&buff_key)
+            .and_then(|b| b.name.as_deref())
+            .filter(|s| !s.is_empty())
+    };
+
+    let resolved = if indirect {
+        lookup_buff().or_else(lookup_skill)
+    } else {
+        lookup_skill().or_else(lookup_buff)
+    };
+
+    resolved.map_or_else(|| format!("Unknown (#{id})"), ToOwned::to_owned)
+}
+
+fn build_timeline(
+    log: &JsonLog,
+    included_players: &[(usize, &JsonPlayer)],
+    phase0_targets: Option<&Vec<usize>>,
+    primary_target: Option<&JsonNpc>,
+) -> TimelineData {
+    let mut player_target_dmg_1s = Vec::with_capacity(included_players.len());
+    let mut squad_len = 0usize;
+
+    for (_, raw) in included_players {
+        let cumulative = if !log.targetless
+            && let Some(targets) = phase0_targets
+            && !targets.is_empty()
+            && !raw.target_damage_1s.is_empty()
+        {
+            sum_cumulative_series(
+                targets
+                    .iter()
+                    .filter_map(|&t_idx| raw.target_damage_1s.get(t_idx))
+                    .filter_map(|per_phase| per_phase.first())
+                    .map(Vec::as_slice),
+            )
+        } else {
+            raw.damage_1s.first().cloned().unwrap_or_default()
+        };
+
+        let deltas = cumulative_to_deltas(&cumulative);
+        if deltas.len() > squad_len {
+            squad_len = deltas.len();
+        }
+        player_target_dmg_1s.push(deltas);
+    }
+
+    let mut squad_target_dmg_1s = vec![0u32; squad_len];
+    for series in &player_target_dmg_1s {
+        for (idx, &delta) in series.iter().enumerate() {
+            if let Some(slot) = squad_target_dmg_1s.get_mut(idx) {
+                *slot = slot.saturating_add(delta);
+            }
+        }
+    }
+
+    let boss_hp_percents = primary_target.map_or_else(Vec::new, |target| {
+        target
+            .health_percents
+            .iter()
+            .map(|&[t_ms, hp]| {
+                let time = f64_to_u32_clamped(t_ms);
+                let pct = f64_to_f32_finite(hp.clamp(0.0, 100.0));
+                (time, pct)
+            })
+            .collect()
+    });
+
+    TimelineData {
+        duration_ms: i64_to_u64(log.duration_ms),
+        squad_target_dmg_1s,
+        player_target_dmg_1s,
+        boss_hp_percents,
+    }
+}
+
+fn sum_cumulative_series<'a>(series: impl Iterator<Item = &'a [i64]>) -> Vec<i64> {
+    let mut sum: Vec<i64> = Vec::new();
+    for s in series {
+        if s.len() > sum.len() {
+            sum.resize(s.len(), 0);
+        }
+        for (idx, &val) in s.iter().enumerate() {
+            if let Some(slot) = sum.get_mut(idx) {
+                *slot = slot.saturating_add(val);
+            }
+        }
+    }
+    sum
+}
+
+fn cumulative_to_deltas(cumulative: &[i64]) -> Vec<u32> {
+    if cumulative.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut deltas = Vec::with_capacity(cumulative.len() - 1);
+    for pair in cumulative.windows(2) {
+        let diff = pair[1].saturating_sub(pair[0]);
+        deltas.push(i64_to_u32(diff));
+    }
+    deltas
+}
+
+fn non_empty_or(value: Option<&str>, fallback: &str) -> String {
+    value
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn i64_to_u64(val: i64) -> u64 {
+    if val <= 0 { 0 } else { val.unsigned_abs() }
+}
+
+fn i64_to_u32(val: i64) -> u32 {
+    u32::try_from(i64_to_u64(val)).unwrap_or(u32::MAX)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_f32_finite(val: f64) -> f32 {
+    if val.is_finite() {
+        let cast = val as f32;
+        if cast.is_finite() { cast } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u32_clamped(val: f64) -> u32 {
+    if !val.is_finite() || val <= 0.0 {
+        0
+    } else if val >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        val as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::parser::RawJsonOutput;
+
+    struct StubParser {
+        temp_dir: std::path::PathBuf,
+        json_path: std::path::PathBuf,
+    }
+
+    impl LogParser for StubParser {
+        fn parse_to_raw_json<'a>(
+            &'a self,
+            _log_path: &'a Path,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RawJsonOutput>> + Send + 'a>> {
+            let temp_dir = self.temp_dir.clone();
+            let json_path = self.json_path.clone();
+            Box::pin(async move {
+                Ok(RawJsonOutput::from_temp_dir(
+                    json_path,
+                    123,
+                    "OK".to_owned(),
+                    temp_dir,
+                ))
+            })
+        }
+    }
+
+    #[test]
+    fn preserves_party_players_when_all_marked_not_in_squad() {
+        let raw: JsonLog = serde_json::from_str(
+            r#"{
+                "name": "Fractal Boss",
+                "players": [
+                    { "name": "Alice", "account": "Alice.1001", "profession": "Firebrand", "friendlyNPC": true },
+                    { "name": "Bob", "account": "Bob.1002", "profession": "Reaper", "notInSquad": true },
+                    { "name": "Carol", "account": "Carol.1003", "profession": "Herald", "notInSquad": true }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let report = normalize_json_log(&raw);
+        assert_eq!(report.players.len(), 2);
+        assert_eq!(report.players[0].name, "Bob");
+        assert_eq!(report.players[1].name, "Carol");
+    }
+
+    #[test]
+    fn converts_cumulative_damage_to_non_negative_deltas() {
+        assert_eq!(cumulative_to_deltas(&[]), Vec::<u32>::new());
+        assert_eq!(cumulative_to_deltas(&[0]), Vec::<u32>::new());
+        assert_eq!(
+            cumulative_to_deltas(&[0, 10_000, 25_000, 24_000, 30_000]),
+            vec![10_000, 15_000, 0, 6_000]
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_log_to_compact_deletes_temp_raw_json() {
+        let dir = tempdir().unwrap();
+        let temp_sub = dir.path().join("parse-temp");
+        fs::create_dir_all(&temp_sub).unwrap();
+        let json_path = temp_sub.join("out.json");
+        fs::write(
+            &json_path,
+            r#"{ "name": "Sabetha", "success": true, "durationMS": 60000 }"#,
+        )
+        .unwrap();
+
+        let parser = StubParser {
+            temp_dir: temp_sub.clone(),
+            json_path: json_path.clone(),
+        };
+
+        let report = parse_log_to_compact(
+            &parser,
+            Path::new("ignored.zevtc"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.encounter.name, "Sabetha");
+        assert!(!json_path.exists());
+        assert!(!temp_sub.exists());
+    }
+}
