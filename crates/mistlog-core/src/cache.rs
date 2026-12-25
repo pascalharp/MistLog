@@ -1,9 +1,12 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -13,12 +16,15 @@ use crate::model::{CACHE_SCHEMA_VERSION, CompactReport, EncounterMode};
 
 const INDEX_FILE_NAME: &str = "index.json";
 const REPORTS_DIR_NAME: &str = "reports";
+const CACHE_KEY_HEX_LEN: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Validated 64-character lowercase SHA-256 hex digest identifying a cached report.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct CacheKey(String);
 
 impl CacheKey {
-    /// Computes a deterministic SHA256 hex key from source path, file size, and mtime.
+    /// Computes a deterministic SHA-256 hex key from source path, file size, and mtime.
     pub fn from_parts(source_id: &str, size_bytes: u64, modified_unix_secs: u64) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(source_id.as_bytes());
@@ -26,7 +32,7 @@ impl CacheKey {
         hasher.update(size_bytes.to_le_bytes());
         hasher.update(modified_unix_secs.to_le_bytes());
 
-        let mut hex = String::with_capacity(64);
+        let mut hex = String::with_capacity(CACHE_KEY_HEX_LEN);
         for byte in hasher.finalize() {
             let _ = write!(hex, "{byte:02x}");
         }
@@ -38,22 +44,58 @@ impl CacheKey {
         Self::from_parts(&source_id, entry.size_bytes, entry.modified_unix_secs)
     }
 
-    pub fn from_raw(key: String) -> Self {
-        Self(key)
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
+impl fmt::Display for CacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for CacheKey {
+    type Err = MistLogError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let valid = raw.len() == CACHE_KEY_HEX_LEN
+            && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid {
+            return Err(MistLogError::CacheCodec(format!(
+                "invalid cache key '{raw}': expected {CACHE_KEY_HEX_LEN} lowercase hex characters"
+            )));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+}
+
+impl TryFrom<String> for CacheKey {
+    type Error = MistLogError;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::from_str(&value)
+    }
+}
+
+impl<'de> Deserialize<'de> for CacheKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheIndexEntry {
-    pub key: String,
+    pub key: CacheKey,
     pub source_path: String,
     pub source_size_bytes: u64,
     pub source_modified_secs: u64,
     pub payload_bytes: u64,
+    pub access_seq: u64,
     pub last_accessed_unix_secs: u64,
     pub encounter_name: String,
     pub mode: EncounterMode,
@@ -68,13 +110,16 @@ pub struct CacheIndexEntry {
 struct CacheIndex {
     schema_version: u32,
     #[serde(default)]
-    entries: HashMap<String, CacheIndexEntry>,
+    next_seq: u64,
+    #[serde(default)]
+    entries: HashMap<CacheKey, CacheIndexEntry>,
 }
 
 impl Default for CacheIndex {
     fn default() -> Self {
         Self {
             schema_version: CACHE_SCHEMA_VERSION,
+            next_seq: 1,
             entries: HashMap::new(),
         }
     }
@@ -96,7 +141,7 @@ impl ReportCache {
     pub fn open(cache_dir: PathBuf, max_entries: usize, max_mb: u64) -> Result<Self> {
         let reports_dir = cache_dir.join(REPORTS_DIR_NAME);
         let index_path = cache_dir.join(INDEX_FILE_NAME);
-        fs::create_dir_all(&reports_dir)?;
+        fs::create_dir_all(&reports_dir).map_err(|err| MistLogError::io_path(&reports_dir, err))?;
 
         let mut cache = Self {
             cache_dir,
@@ -107,8 +152,8 @@ impl ReportCache {
             index: CacheIndex::default(),
         };
 
-        if let Ok(content) = fs::read_to_string(&cache.index_path) {
-            match serde_json::from_str::<CacheIndex>(&content) {
+        match fs::read_to_string(&cache.index_path) {
+            Ok(content) => match serde_json::from_str::<CacheIndex>(&content) {
                 Ok(parsed) if parsed.schema_version == CACHE_SCHEMA_VERSION => {
                     cache.index = parsed;
                 }
@@ -124,7 +169,9 @@ impl ReportCache {
                     tracing::warn!(error = %err, "cache index corrupted, resetting cache");
                     cache.clear()?;
                 }
-            }
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(MistLogError::io_path(&cache.index_path, err)),
         }
 
         Ok(cache)
@@ -148,7 +195,7 @@ impl ReportCache {
         dps_report_url: Option<String>,
         wingman_imported: Option<bool>,
     ) -> Result<()> {
-        let Some(meta) = self.index.entries.get_mut(key.as_str()) else {
+        let Some(meta) = self.index.entries.get_mut(key) else {
             return Ok(());
         };
 
@@ -164,49 +211,60 @@ impl ReportCache {
     pub fn list_entries(&self) -> Vec<&CacheIndexEntry> {
         let mut items: Vec<&CacheIndexEntry> = self.index.entries.values().collect();
         items.sort_by(|a, b| {
-            b.last_accessed_unix_secs
-                .cmp(&a.last_accessed_unix_secs)
-                .then_with(|| a.key.cmp(&b.key))
+            b.access_seq
+                .cmp(&a.access_seq)
+                .then_with(|| a.key.as_str().cmp(b.key.as_str()))
         });
         items
     }
 
     pub fn clear(&mut self) -> Result<()> {
         if self.reports_dir.exists() {
-            fs::remove_dir_all(&self.reports_dir)?;
+            fs::remove_dir_all(&self.reports_dir)
+                .map_err(|err| MistLogError::io_path(&self.reports_dir, err))?;
         }
-        fs::create_dir_all(&self.reports_dir)?;
+        fs::create_dir_all(&self.reports_dir)
+            .map_err(|err| MistLogError::io_path(&self.reports_dir, err))?;
         self.index = CacheIndex::default();
         self.save_index()
     }
 
+    fn next_access_seq(&mut self) -> u64 {
+        let seq = self.index.next_seq;
+        self.index.next_seq = self.index.next_seq.saturating_add(1);
+        seq
+    }
+
     fn get_at(&mut self, key: &CacheKey, now_secs: u64) -> Result<Option<CompactReport>> {
-        if !self.index.entries.contains_key(key.as_str()) {
+        if !self.index.entries.contains_key(key) {
             return Ok(None);
         }
 
-        let bin_path = self.report_path(key.as_str());
-        let Ok(bytes) = fs::read(&bin_path) else {
-            self.index.entries.remove(key.as_str());
-            self.save_index()?;
-            return Ok(None);
+        let bin_path = self.report_path(key);
+        let bytes = match fs::read(&bin_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.index.entries.remove(key);
+                self.save_index()?;
+                return Ok(None);
+            }
+            Err(err) => return Err(MistLogError::io_path(&bin_path, err)),
         };
 
         let report: CompactReport = match postcard::from_bytes::<CompactReport>(&bytes) {
             Ok(report) if report.schema_version == CACHE_SCHEMA_VERSION => report,
             Ok(_) | Err(_) => {
-                tracing::warn!(
-                    key = key.as_str(),
-                    "corrupt or stale cached report, removing"
-                );
+                tracing::warn!(key = %key, "corrupt or stale cached report, removing");
                 let _ = fs::remove_file(&bin_path);
-                self.index.entries.remove(key.as_str());
+                self.index.entries.remove(key);
                 self.save_index()?;
                 return Ok(None);
             }
         };
 
-        if let Some(meta) = self.index.entries.get_mut(key.as_str()) {
+        let seq = self.next_access_seq();
+        if let Some(meta) = self.index.entries.get_mut(key) {
+            meta.access_seq = seq;
             meta.last_accessed_unix_secs = now_secs;
         }
         self.save_index()?;
@@ -224,16 +282,18 @@ impl ReportCache {
             postcard::to_stdvec(report).map_err(|err| MistLogError::CacheCodec(err.to_string()))?;
         let payload_bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
 
-        let bin_path = self.report_path(key.as_str());
+        let bin_path = self.report_path(key);
         write_atomic(&bin_path, &encoded)?;
 
-        let existing = self.index.entries.get(key.as_str());
+        let seq = self.next_access_seq();
+        let existing = self.index.entries.get(key);
         let index_entry = CacheIndexEntry {
-            key: key.as_str().to_owned(),
+            key: key.clone(),
             source_path: entry.path.to_string_lossy().into_owned(),
             source_size_bytes: entry.size_bytes,
             source_modified_secs: entry.modified_unix_secs,
             payload_bytes,
+            access_seq: seq,
             last_accessed_unix_secs: now_secs,
             encounter_name: report.encounter.name.clone(),
             mode: report.encounter.mode,
@@ -244,9 +304,7 @@ impl ReportCache {
             wingman_imported: existing.is_some_and(|e| e.wingman_imported),
         };
 
-        self.index
-            .entries
-            .insert(key.as_str().to_owned(), index_entry);
+        self.index.entries.insert(key.clone(), index_entry);
         self.evict_lru();
         self.save_index()
     }
@@ -266,9 +324,9 @@ impl ReportCache {
                 .entries
                 .values()
                 .min_by(|a, b| {
-                    a.last_accessed_unix_secs
-                        .cmp(&b.last_accessed_unix_secs)
-                        .then_with(|| a.key.cmp(&b.key))
+                    a.access_seq
+                        .cmp(&b.access_seq)
+                        .then_with(|| a.key.as_str().cmp(b.key.as_str()))
                 })
                 .map(|e| e.key.clone());
 
@@ -288,7 +346,7 @@ impl ReportCache {
         write_atomic(&self.index_path, &json)
     }
 
-    fn report_path(&self, key: &str) -> PathBuf {
+    fn report_path(&self, key: &CacheKey) -> PathBuf {
         self.reports_dir.join(format!("{key}.bin"))
     }
 }
@@ -299,8 +357,8 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("cache_file");
     let tmp_path = target.with_file_name(format!("{tmp_name}.tmp"));
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, target)?;
+    fs::write(&tmp_path, bytes).map_err(|err| MistLogError::io_path(&tmp_path, err))?;
+    fs::rename(&tmp_path, target).map_err(|err| MistLogError::io_path(target, err))?;
     Ok(())
 }
 
@@ -361,6 +419,66 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_from_str_rejects_invalid_and_traversal_inputs() {
+        let valid = "0123456789abcdef".repeat(4);
+        assert_eq!(CacheKey::from_str(&valid).unwrap().as_str(), valid);
+        assert!(CacheKey::try_from(valid.clone()).is_ok());
+
+        for bad in [
+            "../target",
+            "../../etc/passwd",
+            "",
+            &"A".repeat(64),
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &format!("{}g", "a".repeat(63)),
+        ] {
+            assert!(
+                matches!(CacheKey::from_str(bad), Err(MistLogError::CacheCodec(_))),
+                "expected invalid key error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_put_and_get_preserve_lru_order_within_same_second() {
+        let dir = tempdir().unwrap();
+        let mut cache = ReportCache::open(dir.path().to_path_buf(), 2, 10).unwrap();
+
+        let mut candidates: Vec<(CacheKey, LogEntry)> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| {
+                let e = sample_entry(name);
+                (CacheKey::from_log_entry(&e), e)
+            })
+            .collect();
+        // Sort descending so the 3rd inserted key has the smallest hex digest.
+        candidates.sort_by(|(ka, _), (kb, _)| kb.as_str().cmp(ka.as_str()));
+
+        let (k1, e1) = &candidates[0];
+        let (k2, e2) = &candidates[1];
+        let (k3, e3) = &candidates[2];
+
+        cache.put(k1, e1, &sample_report("First", 1)).unwrap();
+        cache.put(k2, e2, &sample_report("Second", 1)).unwrap();
+        assert!(cache.get(k1).unwrap().is_some());
+        cache.put(k3, e3, &sample_report("Third", 1)).unwrap();
+
+        assert!(
+            cache.get(k1).unwrap().is_some(),
+            "recently read entry must survive"
+        );
+        assert!(
+            cache.get(k2).unwrap().is_none(),
+            "LRU entry must be evicted"
+        );
+        assert!(
+            cache.get(k3).unwrap().is_some(),
+            "newly inserted entry must not self-evict"
+        );
+    }
+
+    #[test]
     fn postcard_round_trip_and_export_link_persistence() {
         let dir = tempdir().unwrap();
         let entry = sample_entry("vg");
@@ -406,7 +524,6 @@ mod tests {
 
         cache.put_at(&k1, &e1, &sample_report("A", 1), 10).unwrap();
         cache.put_at(&k2, &e2, &sample_report("B", 1), 20).unwrap();
-        // Touch k1 so k2 becomes the least recently used entry.
         assert!(cache.get_at(&k1, 30).unwrap().is_some());
         cache.put_at(&k3, &e3, &sample_report("C", 1), 40).unwrap();
 
@@ -418,7 +535,6 @@ mod tests {
     #[test]
     fn evicts_entries_when_over_byte_cap() {
         let dir = tempdir().unwrap();
-        // Use a tiny explicit byte cap directly on the struct for deterministic eviction testing.
         let mut cache = ReportCache::open(dir.path().to_path_buf(), 100, 1).unwrap();
         cache.max_bytes = 500;
 
@@ -466,7 +582,7 @@ mod tests {
         cache
             .put_at(&key, &entry, &sample_report("Corrupt", 5), 10)
             .unwrap();
-        fs::write(cache.report_path(key.as_str()), b"not-valid-postcard").unwrap();
+        fs::write(cache.report_path(&key), b"not-valid-postcard").unwrap();
 
         assert!(cache.get_at(&key, 20).unwrap().is_none());
         assert_eq!(cache.list_entries(), [] as [&CacheIndexEntry; 0]);

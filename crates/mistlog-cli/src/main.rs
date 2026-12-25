@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
             let key = args
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("usage: inspect <cache_dir> <key>"))?;
-            run_inspect(cache_dir, key)?;
+            run_inspect(cache_dir, &key)?;
         }
         Some("cache-list") => {
             let cache_dir = PathBuf::from(
@@ -227,13 +227,13 @@ fn run_normalize(json_path: PathBuf, cache_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn run_inspect(cache_dir: PathBuf, raw_key: String) -> Result<()> {
+fn run_inspect(cache_dir: PathBuf, raw_key: &str) -> Result<()> {
     let cfg = AppConfig::default();
     let mut cache = ReportCache::open(cache_dir, cfg.cache_max_entries, cfg.cache_max_mb)?;
-    let key = CacheKey::from_raw(raw_key);
+    let key: CacheKey = raw_key.parse()?;
     let report = cache
         .get(&key)?
-        .ok_or_else(|| anyhow::anyhow!("cache entry not found: {}", key.as_str()))?;
+        .ok_or_else(|| anyhow::anyhow!("cache entry not found: {key}"))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

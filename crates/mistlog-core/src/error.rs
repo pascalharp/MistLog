@@ -8,6 +8,13 @@ pub enum MistLogError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 
+    #[error("I/O error for {path}: {source}")]
+    IoPath {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -47,6 +54,15 @@ pub enum MistLogError {
 
     #[error("Operation cancelled")]
     Cancelled,
+}
+
+impl MistLogError {
+    pub fn io_path(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::IoPath {
+            path: path.into(),
+            source,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, MistLogError>;
