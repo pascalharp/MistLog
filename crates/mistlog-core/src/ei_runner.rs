@@ -1,0 +1,445 @@
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Deserialize;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+use crate::ei_manager::build_invocation_command;
+use crate::error::{MistLogError, Result};
+use crate::parser::{LogParser, RawJsonOutput};
+
+static NEXT_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
+
+const PROCESSED_PREFIX: &str = "Processed - ";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EiConfMode {
+    FastJson {
+        out_dir: PathBuf,
+        memory_limit_mb: u64,
+    },
+    LocalHtml {
+        out_dir: PathBuf,
+        parse_combat_replay: bool,
+        memory_limit_mb: u64,
+    },
+}
+
+/// Renders an upstream `GW2EICLI` `Key=Value` `.conf` file.
+pub fn render_conf(mode: &EiConfMode) -> String {
+    match mode {
+        EiConfMode::FastJson {
+            out_dir,
+            memory_limit_mb,
+        } => {
+            format!(
+                "SaveOutHTML=false\n\
+SaveOutJSON=true\n\
+IndentJSON=false\n\
+CompressRaw=false\n\
+RawTimelineArrays=true\n\
+ParsePhases=true\n\
+ParseCombatReplay=false\n\
+ComputeDamageModifiers=false\n\
+DetailledWvW=false\n\
+SkipFailedTries=false\n\
+SaveAtOut=false\n\
+OutLocation={}\n\
+UploadToDPSReports=false\n\
+UploadToWingman=false\n\
+SingleThreaded=false\n\
+ParseMultipleLogs=false\n\
+MemoryLimit={memory_limit_mb}\n",
+                out_dir.display()
+            )
+        }
+        EiConfMode::LocalHtml {
+            out_dir,
+            parse_combat_replay,
+            memory_limit_mb,
+        } => {
+            format!(
+                "SaveOutHTML=true\n\
+SaveOutJSON=false\n\
+ParsePhases=true\n\
+ParseCombatReplay={parse_combat_replay}\n\
+DetailledWvW=false\n\
+SaveAtOut=false\n\
+OutLocation={}\n\
+UploadToDPSReports=false\n\
+UploadToWingman=false\n\
+MemoryLimit={memory_limit_mb}\n",
+                out_dir.display()
+            )
+        }
+    }
+}
+
+/// Subset of upstream `GW2EIParserCLI`'s `ConsoleResultObject` printed after `"Processed - "`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConsoleResultObject {
+    pub file_name: String,
+    pub parsed: bool,
+    pub reason: String,
+    pub status: String,
+    pub generated_files: Vec<String>,
+    pub elapsed: u64,
+}
+
+/// Parses the last `"Processed - {...}"` JSON line emitted by `GW2EICLI` on stdout.
+pub fn parse_processed_line(stdout: &str) -> Option<ConsoleResultObject> {
+    stdout.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        let payload = trimmed.strip_prefix(PROCESSED_PREFIX)?;
+        serde_json::from_str::<ConsoleResultObject>(payload).ok()
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct EiRunner {
+    executable: PathBuf,
+    work_root: PathBuf,
+    memory_limit_mb: u64,
+    semaphore: Arc<Semaphore>,
+}
+
+struct RunArtifacts {
+    output_path: PathBuf,
+    elapsed_ms: u64,
+    status: String,
+}
+
+impl EiRunner {
+    pub fn new(executable: PathBuf, work_root: PathBuf, memory_limit_mb: u64) -> Self {
+        Self {
+            executable,
+            work_root,
+            memory_limit_mb,
+            semaphore: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub async fn generate_local_html(
+        &self,
+        log_path: &Path,
+        out_dir: &Path,
+        parse_combat_replay: bool,
+        cancel: CancellationToken,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(out_dir)?;
+        let conf_dir = self.create_temp_dir()?;
+        let conf_path = conf_dir.join("local_html.conf");
+        let conf_text = render_conf(&EiConfMode::LocalHtml {
+            out_dir: out_dir.to_path_buf(),
+            parse_combat_replay,
+            memory_limit_mb: self.memory_limit_mb,
+        });
+        fs::write(&conf_path, conf_text)?;
+
+        let result = self
+            .run_once(log_path, &conf_path, out_dir, "html", cancel)
+            .await;
+        let _ = fs::remove_dir_all(&conf_dir);
+        result.map(|artifacts| artifacts.output_path)
+    }
+
+    fn create_temp_dir(&self) -> Result<PathBuf> {
+        let id = NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = self
+            .work_root
+            .join(format!("run-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    async fn run_once(
+        &self,
+        log_path: &Path,
+        conf_path: &Path,
+        out_dir: &Path,
+        expected_ext: &str,
+        cancel: CancellationToken,
+    ) -> Result<RunArtifacts> {
+        let _permit = tokio::select! {
+            () = cancel.cancelled() => return Err(MistLogError::Cancelled),
+            res = self.semaphore.acquire() => {
+                res.map_err(|_| MistLogError::Cancelled)?
+            }
+        };
+
+        let mut cmd = build_invocation_command(&self.executable);
+        cmd.arg("-c")
+            .arg(conf_path)
+            .arg(log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = cmd.spawn()?;
+        let output = tokio::select! {
+            () = cancel.cancelled() => return Err(MistLogError::Cancelled),
+            res = child.wait_with_output() => res?,
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let processed = parse_processed_line(&stdout);
+
+        if let Some(ref res) = processed
+            && !res.parsed
+        {
+            return Err(MistLogError::EiProcessFailed {
+                exit_code: output.status.code(),
+                reason: res.reason.clone(),
+                stderr: if stderr.trim().is_empty() {
+                    res.status.clone()
+                } else {
+                    stderr.trim().to_owned()
+                },
+            });
+        }
+
+        if !output.status.success() {
+            return Err(MistLogError::EiProcessFailed {
+                exit_code: output.status.code(),
+                reason: processed
+                    .as_ref()
+                    .map_or_else(|| "NonZeroExit".to_owned(), |r| r.reason.clone()),
+                stderr: stderr.trim().to_owned(),
+            });
+        }
+
+        let output_path = processed
+            .as_ref()
+            .and_then(|res| pick_generated_file(&res.generated_files, expected_ext))
+            .or_else(|| find_output_by_extension(out_dir, expected_ext))
+            .ok_or_else(|| MistLogError::EiOutputMissing(out_dir.to_path_buf()))?;
+
+        let (elapsed_ms, status) =
+            processed.map_or_else(|| (0, "ok".to_owned()), |res| (res.elapsed, res.status));
+
+        Ok(RunArtifacts {
+            output_path,
+            elapsed_ms,
+            status,
+        })
+    }
+}
+
+impl LogParser for EiRunner {
+    fn parse_to_raw_json<'a>(
+        &'a self,
+        log_path: &'a Path,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<RawJsonOutput>> + Send + 'a>> {
+        Box::pin(async move {
+            let temp_dir = self.create_temp_dir()?;
+            let conf_path = temp_dir.join("fast_json.conf");
+            let conf_text = render_conf(&EiConfMode::FastJson {
+                out_dir: temp_dir.clone(),
+                memory_limit_mb: self.memory_limit_mb,
+            });
+
+            if let Err(err) = fs::write(&conf_path, conf_text) {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(err.into());
+            }
+
+            let artifacts = match self
+                .run_once(log_path, &conf_path, &temp_dir, "json", cancel)
+                .await
+            {
+                Ok(artifacts) => artifacts,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&temp_dir);
+                    return Err(err);
+                }
+            };
+
+            Ok(RawJsonOutput::from_temp_dir(
+                artifacts.output_path,
+                artifacts.elapsed_ms,
+                artifacts.status,
+                temp_dir,
+            ))
+        })
+    }
+}
+
+fn pick_generated_file(generated: &[String], expected_ext: &str) -> Option<PathBuf> {
+    generated.iter().find_map(|raw| {
+        let path = PathBuf::from(raw);
+        let matches = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext));
+        (matches && path.is_file()).then_some(path)
+    })
+}
+
+fn find_output_by_extension(out_dir: &Path, expected_ext: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(out_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn renders_fast_json_conf_with_timeline_arrays_and_memory_limit() {
+        let conf = render_conf(&EiConfMode::FastJson {
+            out_dir: PathBuf::from("/tmp/ei_out"),
+            memory_limit_mb: 2048,
+        });
+
+        assert!(conf.contains("SaveOutHTML=false\n"));
+        assert!(conf.contains("SaveOutJSON=true\n"));
+        assert!(conf.contains("RawTimelineArrays=true\n"));
+        assert!(conf.contains("ParsePhases=true\n"));
+        assert!(conf.contains("ParseCombatReplay=false\n"));
+        assert!(conf.contains("ComputeDamageModifiers=false\n"));
+        assert!(conf.contains("UploadToDPSReports=false\n"));
+        assert!(conf.contains("UploadToWingman=false\n"));
+        assert!(conf.contains("OutLocation=/tmp/ei_out\n"));
+        assert!(conf.contains("MemoryLimit=2048\n"));
+    }
+
+    #[test]
+    fn renders_local_html_conf_respecting_combat_replay_toggle() {
+        let conf = render_conf(&EiConfMode::LocalHtml {
+            out_dir: PathBuf::from("/tmp/ei_html"),
+            parse_combat_replay: true,
+            memory_limit_mb: 1024,
+        });
+
+        assert!(conf.contains("SaveOutHTML=true\n"));
+        assert!(conf.contains("SaveOutJSON=false\n"));
+        assert!(conf.contains("ParseCombatReplay=true\n"));
+        assert!(conf.contains("OutLocation=/tmp/ei_html\n"));
+        assert!(conf.contains("MemoryLimit=1024\n"));
+    }
+
+    #[test]
+    fn parses_processed_stdout_json_for_success_and_failure() {
+        let ok_stdout = concat!(
+            "GW2EICLI 3.34.1.0\n",
+            "Processed - {\"fileName\":\"a.zevtc\",\"parsed\":true,\"reason\":\"NotApplicable\",",
+            "\"status\":\"OK\",\"generatedFiles\":[\"/tmp/out/a.json\"],\"elapsed\":1420}\n"
+        );
+        let ok = parse_processed_line(ok_stdout).unwrap();
+        assert!(ok.parsed);
+        assert_eq!(ok.elapsed, 1420);
+        assert_eq!(ok.generated_files, vec!["/tmp/out/a.json"]);
+
+        let err_stdout = "Processed - {\"fileName\":\"bad.zevtc\",\"parsed\":false,\"reason\":\"FileContent\",\"status\":\"Too short\",\"generatedFiles\":[],\"elapsed\":15}\n";
+        let err = parse_processed_line(err_stdout).unwrap();
+        assert!(!err.parsed);
+        assert_eq!(err.reason, "FileContent");
+        assert_eq!(err.status, "Too short");
+    }
+
+    #[test]
+    fn raw_json_output_cleans_up_temp_dir_on_drop() {
+        let dir = tempdir().unwrap();
+        let temp_sub = dir.path().join("run-temp");
+        fs::create_dir_all(&temp_sub).unwrap();
+        let json_path = temp_sub.join("report.json");
+        fs::write(&json_path, b"{}").unwrap();
+
+        {
+            let _out = RawJsonOutput::from_temp_dir(
+                json_path.clone(),
+                100,
+                "OK".to_owned(),
+                temp_sub.clone(),
+            );
+            assert!(temp_sub.exists());
+        }
+
+        assert!(!temp_sub.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_executes_fake_cli_and_cleans_temp_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let fake_cli = dir.path().join("fake-ei.sh");
+        let script = r#"#!/bin/sh
+conf="$2"
+out_dir=$(grep '^OutLocation=' "$conf" | cut -d= -f2-)
+out_file="$out_dir/report.json"
+echo '{"fightName":"Dhuum"}' > "$out_file"
+printf 'Processed - {"fileName":"%s","parsed":true,"reason":"NotApplicable","status":"OK","generatedFiles":["%s"],"elapsed":42}\n' "$3" "$out_file"
+"#;
+        fs::write(&fake_cli, script).unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_file = dir.path().join("sample.zevtc");
+        fs::write(&log_file, b"stub").unwrap();
+
+        let runner = EiRunner::new(fake_cli, dir.path().join("work"), 2048);
+        let raw = runner
+            .parse_to_raw_json(&log_file, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(raw.elapsed_ms, 42);
+        assert_eq!(raw.status, "OK");
+        let json = fs::read_to_string(&raw.json_path).unwrap();
+        assert!(json.contains("Dhuum"));
+        let json_path = raw.json_path.clone();
+        drop(raw);
+        assert!(!json_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_cancels_in_flight_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempdir().unwrap();
+        let slow_cli = dir.path().join("slow-ei.sh");
+        fs::write(&slow_cli, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&slow_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_file = dir.path().join("sample.zevtc");
+        fs::write(&log_file, b"stub").unwrap();
+
+        let runner = EiRunner::new(slow_cli, dir.path().join("work"), 2048);
+        let token = CancellationToken::new();
+        let cancel_clone = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_clone.cancel();
+        });
+
+        let err = runner
+            .parse_to_raw_json(&log_file, token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MistLogError::Cancelled));
+    }
+}

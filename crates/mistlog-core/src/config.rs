@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::constants::DEFAULT_EI_MEMORY_LIMIT_MB;
 use crate::error::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +13,7 @@ pub struct AppConfig {
     pub custom_logs_dir: Option<PathBuf>,
     pub custom_ei_path: Option<PathBuf>,
     pub max_auto_parse_mb: u64,
+    pub ei_memory_limit_mb: u64,
     pub cache_max_entries: usize,
     pub cache_max_mb: u64,
     pub parse_combat_replay_html: bool,
@@ -26,6 +28,7 @@ impl Default for AppConfig {
             custom_logs_dir: None,
             custom_ei_path: None,
             max_auto_parse_mb: 25,
+            ei_memory_limit_mb: DEFAULT_EI_MEMORY_LIMIT_MB,
             cache_max_entries: 200,
             cache_max_mb: 100,
             parse_combat_replay_html: true,
@@ -76,6 +79,7 @@ mod tests {
         assert_eq!(cfg.custom_logs_dir, None);
         assert_eq!(cfg.custom_ei_path, None);
         assert_eq!(cfg.max_auto_parse_mb, 25);
+        assert_eq!(cfg.ei_memory_limit_mb, DEFAULT_EI_MEMORY_LIMIT_MB);
         assert_eq!(cfg.cache_max_entries, 200);
         assert_eq!(cfg.cache_max_mb, 100);
         assert!(cfg.parse_combat_replay_html);
