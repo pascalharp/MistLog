@@ -1,0 +1,51 @@
+# Rust build outputs & caches
+/target/
+**/*.rs.bk
+.xwin-cache/
+*.profraw
+*.profdata
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Combat logs, runtime binaries & local EI outputs
+*.zevtc
+*.evtc
+*.evtc.zip
+*.exe
+*.dll
+*.pdb
+*.zip
+*.html
+*.log
+/tmp_out/
+/ei/
+/cache/
+
+# Allow small synthetic / anonymized test fixtures only
+!crates/mistlog-core/tests/fixtures/
+!crates/mistlog-core/tests/fixtures/**
+
+# Python (uv helper scripts)
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# AI agents, editors & OS metadata
+.agents/
+.claude/
+.cursor/
+.vscode/
+.idea/
+.zed/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
