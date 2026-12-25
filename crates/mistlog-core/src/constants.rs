@@ -35,72 +35,63 @@ pub const BOON_RESOLUTION: u64 = 873;
 pub const BOON_SWIFTNESS: u64 = 719;
 pub const BOON_RESISTANCE: u64 = 26980;
 
-const COLOR_GUARDIAN: [f32; 3] = [
+pub(crate) const COLOR_GUARDIAN: [f32; 3] = [
     0x72 as f32 / 255.0,
     0xC1 as f32 / 255.0,
     0xD9 as f32 / 255.0,
 ];
-const COLOR_WARRIOR: [f32; 3] = [
+pub(crate) const COLOR_WARRIOR: [f32; 3] = [
     0xFF as f32 / 255.0,
     0xD1 as f32 / 255.0,
     0x66 as f32 / 255.0,
 ];
-const COLOR_ENGINEER: [f32; 3] = [
+pub(crate) const COLOR_ENGINEER: [f32; 3] = [
     0xD0 as f32 / 255.0,
     0x9C as f32 / 255.0,
     0x59 as f32 / 255.0,
 ];
-const COLOR_RANGER: [f32; 3] = [
+pub(crate) const COLOR_RANGER: [f32; 3] = [
     0x8C as f32 / 255.0,
     0xDC as f32 / 255.0,
     0x82 as f32 / 255.0,
 ];
-const COLOR_THIEF: [f32; 3] = [
+pub(crate) const COLOR_THIEF: [f32; 3] = [
     0xC0 as f32 / 255.0,
     0x8F as f32 / 255.0,
     0x95 as f32 / 255.0,
 ];
-const COLOR_ELEMENTALIST: [f32; 3] = [
+pub(crate) const COLOR_ELEMENTALIST: [f32; 3] = [
     0xF6 as f32 / 255.0,
     0x8A as f32 / 255.0,
     0x87 as f32 / 255.0,
 ];
-const COLOR_MESMER: [f32; 3] = [
+pub(crate) const COLOR_MESMER: [f32; 3] = [
     0xB6 as f32 / 255.0,
     0x79 as f32 / 255.0,
     0xD5 as f32 / 255.0,
 ];
-const COLOR_NECROMANCER: [f32; 3] = [
+pub(crate) const COLOR_NECROMANCER: [f32; 3] = [
     0x52 as f32 / 255.0,
     0xA7 as f32 / 255.0,
     0x6F as f32 / 255.0,
 ];
-const COLOR_REVENANT: [f32; 3] = [
+pub(crate) const COLOR_REVENANT: [f32; 3] = [
     0xD1 as f32 / 255.0,
     0x6E as f32 / 255.0,
     0x5A as f32 / 255.0,
 ];
-const COLOR_UNKNOWN: [f32; 3] = [0.75, 0.75, 0.75];
+pub(crate) const COLOR_UNKNOWN: [f32; 3] = [0.75, 0.75, 0.75];
 
-/// Returns the standard Guild Wars 2 RGB color (0.0..=1.0) for a core profession or elite spec.
+/// Returns the standard Guild Wars 2 RGB color (`0.0..=1.0`) for a core profession or elite spec
+/// without heap allocation for known specializations.
 pub fn profession_color_rgb(profession: &str) -> [f32; 3] {
-    match profession.to_ascii_lowercase().as_str() {
-        "guardian" | "dragonhunter" | "firebrand" | "willbender" => COLOR_GUARDIAN,
-        "warrior" | "berserker" | "spellbreaker" | "bladesworn" => COLOR_WARRIOR,
-        "engineer" | "scrapper" | "holosmith" | "mechanist" => COLOR_ENGINEER,
-        "ranger" | "druid" | "soulbeast" | "untamed" => COLOR_RANGER,
-        "thief" | "daredevil" | "deadeye" | "specter" => COLOR_THIEF,
-        "elementalist" | "tempest" | "weaver" | "catalyst" => COLOR_ELEMENTALIST,
-        "mesmer" | "chronomancer" | "mirage" | "virtuoso" => COLOR_MESMER,
-        "necromancer" | "reaper" | "scourge" | "harbinger" => COLOR_NECROMANCER,
-        "revenant" | "herald" | "renegade" | "vindicator" => COLOR_REVENANT,
-        _ => COLOR_UNKNOWN,
-    }
+    crate::model::Profession::from_ei_name(profession).color_rgb()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Profession;
 
     #[test]
     fn maps_core_and_elite_specs_case_insensitively() {
@@ -117,8 +108,33 @@ mod tests {
     }
 
     #[test]
+    fn maps_visions_of_eternity_elite_specs_and_round_trips_names() {
+        let cases = [
+            ("Luminary", COLOR_GUARDIAN),
+            ("Paragon", COLOR_WARRIOR),
+            ("Amalgam", COLOR_ENGINEER),
+            ("Galeshot", COLOR_RANGER),
+            ("Antiquary", COLOR_THIEF),
+            ("Evoker", COLOR_ELEMENTALIST),
+            ("Troubadour", COLOR_MESMER),
+            ("Ritualist", COLOR_NECROMANCER),
+            ("Conduit", COLOR_REVENANT),
+        ];
+
+        for (name, color) in cases {
+            let spec = Profession::from_ei_name(name);
+            assert_eq!(spec.as_str(), name);
+            assert_eq!(spec.color_rgb(), color);
+        }
+    }
+
+    #[test]
     fn unknown_profession_returns_neutral_fallback() {
         assert_eq!(profession_color_rgb("UnknownSpec"), COLOR_UNKNOWN);
         assert_eq!(profession_color_rgb(""), COLOR_UNKNOWN);
+        assert_eq!(
+            Profession::from_ei_name(""),
+            Profession::Unknown("Unknown".to_owned())
+        );
     }
 }

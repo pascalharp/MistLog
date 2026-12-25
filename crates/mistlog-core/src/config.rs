@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::constants::DEFAULT_EI_MEMORY_LIMIT_MB;
 use crate::error::{MistLogError, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub custom_logs_dir: Option<PathBuf>,
@@ -20,6 +21,24 @@ pub struct AppConfig {
     pub dps_report_user_token: Option<String>,
     pub show_account_names: bool,
     pub show_extended_boons: bool,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let token = self.dps_report_user_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("AppConfig")
+            .field("custom_logs_dir", &self.custom_logs_dir)
+            .field("custom_ei_path", &self.custom_ei_path)
+            .field("max_auto_parse_mb", &self.max_auto_parse_mb)
+            .field("ei_memory_limit_mb", &self.ei_memory_limit_mb)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .field("cache_max_mb", &self.cache_max_mb)
+            .field("parse_combat_replay_html", &self.parse_combat_replay_html)
+            .field("dps_report_user_token", &token)
+            .field("show_account_names", &self.show_account_names)
+            .field("show_extended_boons", &self.show_extended_boons)
+            .finish()
+    }
 }
 
 impl Default for AppConfig {
@@ -119,5 +138,16 @@ mod tests {
         expected.save_to_path(&path).unwrap();
         let loaded = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded, expected);
+    }
+
+    #[test]
+    fn debug_output_redacts_dps_report_user_token() {
+        let cfg = AppConfig {
+            dps_report_user_token: Some("super-secret-token-123".to_owned()),
+            ..AppConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("super-secret-token-123"));
+        assert!(rendered.contains("<redacted>"));
     }
 }

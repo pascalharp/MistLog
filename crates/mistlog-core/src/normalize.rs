@@ -18,7 +18,7 @@ use crate::error::{MistLogError, Result};
 use crate::model::{
     CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, EncounterMeta,
     EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
-    TimelineData,
+    Profession, TimelineData,
 };
 use crate::parser::LogParser;
 
@@ -48,7 +48,7 @@ pub async fn parse_log_to_compact(
 }
 
 /// Converts a deserialized `GW2EIJSON` [`JsonLog`] into `MistLog`'s compact UI domain model.
-pub fn normalize_json_log(log: &JsonLog) -> CompactReport {
+pub(crate) fn normalize_json_log(log: &JsonLog) -> CompactReport {
     let included_players = select_included_players(&log.players);
     let players: Vec<PlayerInfo> = included_players
         .iter()
@@ -56,7 +56,7 @@ pub fn normalize_json_log(log: &JsonLog) -> CompactReport {
             name: non_empty_or(p.name.as_deref(), "Unknown"),
             account: non_empty_or(p.account.as_deref(), ""),
             group: p.group,
-            profession: non_empty_or(p.profession.as_deref(), "Unknown"),
+            profession: Profession::from_ei_name(p.profession.as_deref().unwrap_or("")),
         })
         .collect();
 
@@ -367,10 +367,6 @@ fn build_deaths(
     let mut events = Vec::new();
 
     for (player_index, (_, raw)) in included_players.iter().enumerate() {
-        let player_name = non_empty_or(raw.name.as_deref(), "Unknown");
-        let account = raw.account.clone().unwrap_or_default();
-        let profession = non_empty_or(raw.profession.as_deref(), "Unknown");
-
         for recap in &raw.death_recap {
             let to_down = recap
                 .to_down
@@ -385,9 +381,6 @@ fn build_deaths(
 
             events.push(DeathEvent {
                 player_index,
-                player_name: player_name.clone(),
-                account: account.clone(),
-                profession: profession.clone(),
                 death_time_ms: recap.death_time,
                 to_down,
                 to_kill,
@@ -672,5 +665,41 @@ mod tests {
         assert_eq!(report.encounter.name, "Sabetha");
         assert!(!json_path.exists());
         assert!(!temp_sub.exists());
+    }
+
+    #[test]
+    fn normalizes_targetless_lcm_and_clamps_out_of_bounds_or_negative_fields() {
+        let raw: JsonLog = serde_json::from_str(
+            r#"{
+                "name": "Targetless Trio",
+                "isCM": true,
+                "isLegendaryCM": true,
+                "targetless": true,
+                "durationMS": -500,
+                "phases": [{ "name": "Full", "start": 0, "end": 1000, "targets": [99] }],
+                "targets": [],
+                "players": [{
+                    "name": "",
+                    "profession": "",
+                    "dpsAll": [{ "dps": 5000000000, "damage": -10 }],
+                    "damage1S": [[0, 1200, 3000]]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let report = normalize_json_log(&raw);
+        assert_eq!(report.encounter.mode, EncounterMode::LegendaryChallenge);
+        assert!(report.encounter.targetless);
+        assert_eq!(report.encounter.duration_ms, 0);
+        assert_eq!(report.players[0].name, "Unknown");
+        assert_eq!(
+            report.players[0].profession,
+            Profession::Unknown("Unknown".to_owned())
+        );
+        assert_eq!(report.phases[0].target_indices, Vec::<usize>::new());
+        assert_eq!(report.phases[0].players[0].all_dps, u32::MAX);
+        assert_eq!(report.phases[0].players[0].all_damage, 0);
+        assert_eq!(report.timeline.squad_target_dmg_1s, vec![1200, 1800]);
     }
 }

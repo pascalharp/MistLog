@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use mistlog_core::{EncounterMode, parse_and_normalize_file};
+use mistlog_core::{EncounterMode, Profession, parse_and_normalize_file};
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -26,7 +26,9 @@ fn normalizes_nm_kill_multi_target_fixture_with_ei_parity() {
     // Bystander (notInSquad: true) is excluded because squad players exist.
     assert_eq!(report.players.len(), 2);
     assert_eq!(report.players[0].name, "Alpha");
+    assert_eq!(report.players[0].profession, Profession::Firebrand);
     assert_eq!(report.players[1].name, "Beta");
+    assert_eq!(report.players[1].profession, Profession::Scourge);
 
     // Phase 0 sums MAIN (0) + BLOCKING (1), ignoring NONBLOCKING (2) and isFake (3).
     assert_eq!(report.phases.len(), 2);
@@ -101,12 +103,13 @@ fn normalizes_cm_wipe_fixture_with_deaths_and_nan_sanitization() {
 
     // Deaths flattened chronologically across squad (Delta at 62s before Gamma at 80s).
     assert_eq!(report.deaths.len(), 2);
-    assert_eq!(report.deaths[0].player_name, "Delta");
-    assert_eq!(report.deaths[0].death_time_ms, 62_000);
-    assert_eq!(report.deaths[0].to_down[0].skill_name, "Unknown (#999999)");
+    let delta_death = &report.deaths[0];
+    assert_eq!(report.players[delta_death.player_index].name, "Delta");
+    assert_eq!(delta_death.death_time_ms, 62_000);
+    assert_eq!(delta_death.to_down[0].skill_name, "Unknown (#999999)");
 
     let gamma_death = &report.deaths[1];
-    assert_eq!(gamma_death.player_name, "Gamma");
+    assert_eq!(report.players[gamma_death.player_index].name, "Gamma");
     assert_eq!(gamma_death.death_time_ms, 80_000);
     assert_eq!(gamma_death.to_down[0].skill_name, "Greater Death Mark");
     assert!(!gamma_death.to_down[0].indirect);
