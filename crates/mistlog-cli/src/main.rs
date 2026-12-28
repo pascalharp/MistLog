@@ -1,13 +1,16 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::collections::BTreeMap;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use mistlog_core::constants::ADDON_NAME;
 use mistlog_core::{
-    AppConfig, CacheKey, EiManager, EiRunner, EiRuntimeStatus, LogEntry, LogFormat, LogParser,
-    ReportCache, parse_and_normalize_file, resolve_logs_dir, scan_logs_dir,
+    AppConfig, ArchiveFilter, ArchiveIndex, CacheKey, EiManager, EiRunner, EiRuntimeStatus,
+    EncounterCategory, LogEntry, LogFormat, LogParser, ReportCache, parse_and_normalize_file,
+    resolve_logs_dir, scan_logs_dir,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -63,15 +66,27 @@ async fn main() -> Result<()> {
             );
             run_cache_list(cache_dir)?;
         }
+        Some("archive-scan") => {
+            let logs_dir =
+                PathBuf::from(args.next().ok_or_else(|| {
+                    anyhow::anyhow!("usage: archive-scan <logs_dir> [index_path]")
+                })?);
+            let index_path = args.next().map(PathBuf::from);
+            run_archive_scan(&logs_dir, index_path.as_deref())?;
+        }
+        Some("archive-dry-run") => {
+            let rest: Vec<String> = args.collect();
+            run_archive_dry_run(&rest)?;
+        }
         Some(other) => {
             anyhow::bail!(
-                "unknown command '{other}'. Supported commands: scan, ei-status, raw-parse, normalize, inspect, cache-list"
+                "unknown command '{other}'. Supported commands: scan, ei-status, raw-parse, normalize, inspect, cache-list, archive-scan, archive-dry-run"
             );
         }
         None => {
             println!("{ADDON_NAME} CLI v{}", env!("CARGO_PKG_VERSION"));
             println!(
-                "Commands: scan [logs_dir] | ei-status [ei_dir] | raw-parse <ei_dir> <log_path> | normalize <ei_json> [cache_dir] | inspect <cache_dir> <key> | cache-list <cache_dir>"
+                "Commands: scan [logs_dir] | ei-status [ei_dir] | raw-parse <ei_dir> <log_path> | normalize <ei_json> [cache_dir] | inspect <cache_dir> <key> | cache-list <cache_dir> | archive-scan <logs_dir> [index_path] | archive-dry-run <logs_dir> [flags]"
             );
         }
     }
@@ -79,6 +94,124 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn run_archive_scan(logs_dir: &Path, index_path: Option<&Path>) -> Result<()> {
+    let mut index = match index_path {
+        Some(path) => ArchiveIndex::open(path.to_path_buf())?,
+        None => ArchiveIndex::empty(PathBuf::from("archive_index.bin")),
+    };
+
+    let started = Instant::now();
+    let stats = index.rescan(logs_dir)?;
+    let elapsed_ms = started.elapsed().as_millis();
+
+    if index_path.is_some() {
+        index.save()?;
+    }
+
+    println!(
+        "Archive scan complete in {elapsed_ms} ms: total={}, new={}, reused={}, pruned={}, unreadable={}",
+        stats.total_entries,
+        stats.indexed_new,
+        stats.reused_cached,
+        stats.pruned_missing,
+        stats.unreadable_headers
+    );
+
+    let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in index.entries() {
+        *by_category.entry(entry.category.to_string()).or_insert(0) += 1;
+    }
+    if !by_category.is_empty() {
+        println!("By category:");
+        for (cat, count) in by_category {
+            println!("  {cat}: {count}");
+        }
+    }
+
+    println!("Newest entries (up to 20):");
+    for entry in index.entries().iter().take(20) {
+        let ts = entry
+            .timestamp
+            .map_or_else(|| "unknown-time".to_owned(), |t| t.to_string());
+        let species = entry
+            .species_id
+            .map_or_else(|| "none".to_owned(), |id| id.to_string());
+        let evtc_date = entry.evtc_date.as_deref().unwrap_or("-");
+        let size_kb = entry.size_bytes / 1024;
+        println!(
+            "  [{ts}] {} ({}) | id={species} | evtc={evtc_date} | {size_kb} KB",
+            entry.boss_name, entry.category
+        );
+    }
+
+    Ok(())
+}
+
+fn run_archive_dry_run(args: &[String]) -> Result<()> {
+    let logs_dir = PathBuf::from(args.first().ok_or_else(|| {
+        anyhow::anyhow!(
+            "usage: archive-dry-run <logs_dir> [--older-days N] [--smaller-kb N] [--larger-mb N] [--boss SUBSTR] [--category CAT]"
+        )
+    })?);
+
+    let mut filter = ArchiveFilter::default();
+    let mut i = 1usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let val = args
+            .get(i + 1)
+            .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))?;
+        match flag {
+            "--older-days" => filter.older_than_days = Some(val.parse()?),
+            "--smaller-kb" => filter.smaller_than_kb = Some(val.parse()?),
+            "--larger-mb" => filter.larger_than_mb = Some(val.parse()?),
+            "--boss" => filter.search = Some(val.clone()),
+            "--category" => filter.category = Some(parse_category(val)?),
+            other => anyhow::bail!("unknown flag '{other}'"),
+        }
+        i += 2;
+    }
+
+    let mut index = ArchiveIndex::empty(PathBuf::from("archive_index.bin"));
+    let _ = index.rescan(&logs_dir)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let plan = index.build_cleanup_plan(&logs_dir, &filter, now)?;
+    let total_mb = plan.total_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "Dry-run cleanup: matched={} ({total_mb:.2} MB), skipped_pinned={}, skipped_outside_root={}",
+        plan.targets.len(),
+        plan.skipped_pinned_count,
+        plan.skipped_outside_root_count
+    );
+    for target in plan.targets.iter().take(20) {
+        let size_kb = target.size_bytes / 1024;
+        println!(
+            "  [WOULD DELETE] {} | {size_kb} KB | {}",
+            target.boss_name,
+            target.path.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn parse_category(raw: &str) -> Result<EncounterCategory> {
+    match raw.to_ascii_lowercase().as_str() {
+        "raid" => Ok(EncounterCategory::Raid),
+        "strike" => Ok(EncounterCategory::Strike),
+        "fractal" => Ok(EncounterCategory::Fractal),
+        "convergence" => Ok(EncounterCategory::Convergence),
+        "golem" => Ok(EncounterCategory::Golem),
+        "wvw" => Ok(EncounterCategory::WvW),
+        "other" => Ok(EncounterCategory::Other),
+        _ => anyhow::bail!(
+            "unknown category '{raw}'. Expected: raid, strike, fractal, convergence, golem, wvw, other"
+        ),
+    }
+}
 fn run_scan(custom_dir: Option<PathBuf>) -> Result<()> {
     let config = AppConfig {
         custom_logs_dir: custom_dir,

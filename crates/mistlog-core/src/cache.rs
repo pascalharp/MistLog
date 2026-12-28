@@ -249,6 +249,30 @@ impl ReportCache {
         items
     }
 
+    /// Removes a single cached report entry and deletes its `.bin` payload if present.
+    /// Returns `Ok(true)` if an index entry existed and was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if deleting the payload fails with an error other than
+    /// `NotFound`, or [`MistLogError::IoPath`] / [`MistLogError::Json`] if persisting `index.json`
+    /// fails.
+    pub fn remove(&mut self, key: &CacheKey) -> Result<bool> {
+        if self.index.entries.remove(key).is_none() {
+            return Ok(false);
+        }
+
+        let bin_path = self.report_path(key);
+        match fs::remove_file(&bin_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(MistLogError::io_path(&bin_path, err)),
+        }
+
+        self.save_index()?;
+        Ok(true)
+    }
+
     /// Deletes all cached report payloads and resets `index.json` to an empty state.
     ///
     /// # Errors
@@ -623,5 +647,26 @@ mod tests {
 
         assert!(cache.get_at(&key, 20).unwrap().is_none());
         assert_eq!(cache.list_entries(), [] as [&CacheIndexEntry; 0]);
+    }
+
+    #[test]
+    fn remove_deletes_payload_and_persists_index() {
+        let dir = tempdir().unwrap();
+        let mut cache = ReportCache::open(dir.path().to_path_buf(), 10, 10).unwrap();
+        let entry = sample_entry("removable");
+        let key = CacheKey::from_log_entry(&entry);
+
+        cache
+            .put_at(&key, &entry, &sample_report("Removable", 5), 10)
+            .unwrap();
+        let bin_path = cache.report_path(&key);
+        assert!(bin_path.exists());
+
+        assert!(cache.remove(&key).unwrap());
+        assert!(!bin_path.exists());
+        assert!(!cache.remove(&key).unwrap());
+
+        let reopened = ReportCache::open(dir.path().to_path_buf(), 10, 10).unwrap();
+        assert_eq!(reopened.list_entries(), [] as [&CacheIndexEntry; 0]);
     }
 }

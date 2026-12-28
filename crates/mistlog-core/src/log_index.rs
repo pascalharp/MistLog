@@ -2,11 +2,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::error::{MistLogError, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogFormat {
     Zevtc,
     Evtc,
@@ -21,7 +22,7 @@ pub enum LogFormat {
 /// let ts = LogTimestamp::parse_from_filename("20261225-201530.zevtc").unwrap();
 /// assert_eq!(ts.to_string(), "2026-12-25 20:15:30");
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LogTimestamp {
     pub year: u16,
     pub month: u8,

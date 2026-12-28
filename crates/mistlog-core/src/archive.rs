@@ -1,0 +1,977 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::cache::{CacheKey, ReportCache};
+use crate::error::{MistLogError, Result};
+use crate::evtc_header::{EncounterCategory, read_evtc_header, resolve_encounter_display};
+use crate::log_index::{LogFormat, LogTimestamp, detect_log_format, scan_logs_dir};
+use crate::model::{CompactReport, EncounterMode};
+
+pub const ARCHIVE_SCHEMA_VERSION: u32 = 1;
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedOutcome {
+    pub encounter_name: String,
+    pub mode: EncounterMode,
+    pub success: bool,
+    pub duration_ms: u64,
+    pub wipe_hp_percent: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveEntry {
+    pub key: CacheKey,
+    pub path: PathBuf,
+    pub boss_folder: Option<String>,
+    pub timestamp: Option<LogTimestamp>,
+    pub modified_unix_secs: u64,
+    pub size_bytes: u64,
+    pub format: LogFormat,
+    pub evtc_date: Option<String>,
+    pub revision: Option<u8>,
+    pub species_id: Option<u16>,
+    pub boss_name: String,
+    pub category: EncounterCategory,
+    pub pinned: bool,
+    pub outcome: Option<CachedOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RescanStats {
+    pub total_entries: usize,
+    pub indexed_new: usize,
+    pub reused_cached: usize,
+    pub pruned_missing: usize,
+    pub unreadable_headers: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum OutcomeFilter {
+    #[default]
+    All,
+    UnparsedOnly,
+    KillsOnly,
+    WipesOnly,
+    WipeHpAtLeast(f32),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArchiveFilter {
+    pub search: Option<String>,
+    pub category: Option<EncounterCategory>,
+    pub species_id: Option<u16>,
+    pub older_than_days: Option<u32>,
+    pub smaller_than_kb: Option<u64>,
+    pub larger_than_mb: Option<u64>,
+    pub outcome: OutcomeFilter,
+    pub only_pinned: bool,
+}
+
+impl ArchiveFilter {
+    pub fn matches(&self, entry: &ArchiveEntry, now_unix_secs: u64) -> bool {
+        if self.only_pinned && !entry.pinned {
+            return false;
+        }
+
+        if let Some(category) = self.category
+            && entry.category != category
+        {
+            return false;
+        }
+
+        if let Some(species_id) = self.species_id
+            && entry.species_id != Some(species_id)
+        {
+            return false;
+        }
+
+        if let Some(days) = self.older_than_days {
+            let max_age_secs = u64::from(days).saturating_mul(SECONDS_PER_DAY);
+            let age_secs = now_unix_secs.saturating_sub(entry.modified_unix_secs);
+            if age_secs < max_age_secs {
+                return false;
+            }
+        }
+
+        if let Some(max_kb) = self.smaller_than_kb {
+            let max_bytes = max_kb.saturating_mul(1024);
+            if entry.size_bytes > max_bytes {
+                return false;
+            }
+        }
+
+        if let Some(min_mb) = self.larger_than_mb {
+            let min_bytes = min_mb.saturating_mul(1024 * 1024);
+            if entry.size_bytes < min_bytes {
+                return false;
+            }
+        }
+
+        if !matches_outcome(self.outcome, entry.outcome.as_ref()) {
+            return false;
+        }
+
+        if let Some(query) = self
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            let needle = query.to_ascii_lowercase();
+            let in_boss = entry.boss_name.to_ascii_lowercase().contains(&needle);
+            let in_folder = entry
+                .boss_folder
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase().contains(&needle));
+            let in_path = entry
+                .path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains(&needle);
+            if !in_boss && !in_folder && !in_path {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+fn matches_outcome(filter: OutcomeFilter, outcome: Option<&CachedOutcome>) -> bool {
+    match filter {
+        OutcomeFilter::All => true,
+        OutcomeFilter::UnparsedOnly => outcome.is_none(),
+        OutcomeFilter::KillsOnly => outcome.is_some_and(|o| o.success),
+        OutcomeFilter::WipesOnly => outcome.is_some_and(|o| !o.success),
+        OutcomeFilter::WipeHpAtLeast(min_hp) => {
+            outcome.is_some_and(|o| !o.success && o.wipe_hp_percent.is_some_and(|hp| hp >= min_hp))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupTarget {
+    pub key: CacheKey,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub boss_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPlan {
+    pub logs_root: PathBuf,
+    pub targets: Vec<CleanupTarget>,
+    pub total_bytes: u64,
+    pub skipped_pinned_count: usize,
+    pub skipped_outside_root_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupFailure {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+    pub cache_entries_removed: usize,
+    pub failed: Vec<CleanupFailure>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ArchiveStore {
+    schema_version: u32,
+    entries: Vec<ArchiveEntry>,
+}
+
+impl Default for ArchiveStore {
+    fn default() -> Self {
+        Self {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            entries: Vec::new(),
+        }
+    }
+}
+
+pub struct ArchiveIndex {
+    index_path: PathBuf,
+    entries: Vec<ArchiveEntry>,
+}
+
+impl ArchiveIndex {
+    /// Opens or initializes a persistent pure-Rust `postcard` archive index at `index_path`.
+    /// Resets cleanly if the file has a mismatched schema version or cannot be decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if reading an existing index file fails with an error
+    /// other than `NotFound`.
+    pub fn open(index_path: PathBuf) -> Result<Self> {
+        let bytes = match fs::read(&index_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    index_path,
+                    entries: Vec::new(),
+                });
+            }
+            Err(err) => return Err(MistLogError::io_path(&index_path, err)),
+        };
+
+        let entries = match postcard::from_bytes::<ArchiveStore>(&bytes) {
+            Ok(store) if store.schema_version == ARCHIVE_SCHEMA_VERSION => store.entries,
+            Ok(stale) => {
+                tracing::info!(
+                    found = stale.schema_version,
+                    expected = ARCHIVE_SCHEMA_VERSION,
+                    "archive index schema version changed, starting fresh"
+                );
+                Vec::new()
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %index_path.display(),
+                    error = %err,
+                    "archive index corrupted, starting fresh"
+                );
+                Vec::new()
+            }
+        };
+
+        Ok(Self {
+            index_path,
+            entries,
+        })
+    }
+
+    /// Creates an empty in-memory index associated with `index_path`.
+    pub fn empty(index_path: PathBuf) -> Self {
+        Self {
+            index_path,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn index_path(&self) -> &Path {
+        &self.index_path
+    }
+
+    pub fn entries(&self) -> &[ArchiveEntry] {
+        &self.entries
+    }
+
+    pub fn get(&self, key: &CacheKey) -> Option<&ArchiveEntry> {
+        self.entries.iter().find(|entry| &entry.key == key)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.size_bytes).sum()
+    }
+
+    /// Atomically persists the archive index to disk using a sibling `.tmp` file and rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::CacheCodec`] if `postcard` encoding fails, or
+    /// [`MistLogError::IoPath`] if creating directories, writing the temp file, or renaming fails.
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.index_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| MistLogError::io_path(parent, err))?;
+        }
+
+        let store = ArchiveStore {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            entries: self.entries.clone(),
+        };
+        let encoded = postcard::to_stdvec(&store)
+            .map_err(|err| MistLogError::CacheCodec(format!("archive encode failed: {err}")))?;
+
+        let tmp_path = temp_index_path(&self.index_path);
+        fs::write(&tmp_path, encoded).map_err(|err| MistLogError::io_path(&tmp_path, err))?;
+        if let Err(err) = replace_file(&tmp_path, &self.index_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(MistLogError::io_path(&self.index_path, err));
+        }
+
+        Ok(())
+    }
+
+    /// Incrementally scans `logs_dir`, reusing unchanged entries (preserving `pinned` and
+    /// `outcome`) and reading only the 16-byte EVTC header for new or modified logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::LogsDirNotFound`] if `logs_dir` does not exist without modifying
+    /// the current index entries.
+    pub fn rescan(&mut self, logs_dir: &Path) -> Result<RescanStats> {
+        let scanned = scan_logs_dir(logs_dir)?;
+
+        let mut existing: HashMap<CacheKey, ArchiveEntry> = self
+            .entries
+            .drain(..)
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+
+        let mut next_entries = Vec::with_capacity(scanned.len());
+        let mut stats = RescanStats::default();
+
+        for log in scanned {
+            let key = CacheKey::from_log_entry(&log);
+            if let Some(mut prev) = existing.remove(&key) {
+                prev.path = log.path;
+                prev.boss_folder = log.boss_folder;
+                prev.timestamp = log.timestamp;
+                prev.modified_unix_secs = log.modified_unix_secs;
+                prev.size_bytes = log.size_bytes;
+                prev.format = log.format;
+                next_entries.push(prev);
+                stats.reused_cached = stats.reused_cached.saturating_add(1);
+                continue;
+            }
+
+            let header = match read_evtc_header(&log.path, log.format) {
+                Ok(Some(hdr)) => Some(hdr),
+                Ok(None) => {
+                    stats.unreadable_headers = stats.unreadable_headers.saturating_add(1);
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %log.path.display(),
+                        error = %err,
+                        "failed to read EVTC header during archive scan"
+                    );
+                    stats.unreadable_headers = stats.unreadable_headers.saturating_add(1);
+                    None
+                }
+            };
+
+            let species_id = header.as_ref().map(|h| h.species_id);
+            let (boss_name, category) =
+                resolve_encounter_display(None, species_id, log.boss_folder.as_deref());
+
+            next_entries.push(ArchiveEntry {
+                key,
+                path: log.path,
+                boss_folder: log.boss_folder,
+                timestamp: log.timestamp,
+                modified_unix_secs: log.modified_unix_secs,
+                size_bytes: log.size_bytes,
+                format: log.format,
+                evtc_date: header.as_ref().map(|h| h.evtc_date.clone()),
+                revision: header.as_ref().map(|h| h.revision),
+                species_id,
+                boss_name,
+                category,
+                pinned: false,
+                outcome: None,
+            });
+            stats.indexed_new = stats.indexed_new.saturating_add(1);
+        }
+
+        stats.pruned_missing = existing.len();
+        sort_entries_newest_first(&mut next_entries);
+        stats.total_entries = next_entries.len();
+        self.entries = next_entries;
+
+        Ok(stats)
+    }
+
+    /// Merges lightweight encounter outcomes from `cache` into matching archive entries without
+    /// erasing previously persisted outcomes for reports that `ReportCache` has already evicted.
+    pub fn sync_from_report_cache(&mut self, cache: &ReportCache) -> usize {
+        let by_key: HashMap<&CacheKey, &crate::cache::CacheIndexEntry> = cache
+            .list_entries()
+            .into_iter()
+            .map(|entry| (&entry.key, entry))
+            .collect();
+
+        let mut updated = 0usize;
+        for entry in &mut self.entries {
+            let Some(cached) = by_key.get(&entry.key) else {
+                continue;
+            };
+            let outcome = CachedOutcome {
+                encounter_name: cached.encounter_name.clone(),
+                mode: cached.mode,
+                success: cached.success,
+                duration_ms: cached.duration_ms,
+                wipe_hp_percent: cached.wipe_hp_percent,
+            };
+            if entry.outcome.as_ref() != Some(&outcome) {
+                let (boss_name, category) = resolve_encounter_display(
+                    Some(&outcome.encounter_name),
+                    entry.species_id,
+                    entry.boss_folder.as_deref(),
+                );
+                entry.boss_name = boss_name;
+                entry.category = category;
+                entry.outcome = Some(outcome);
+                updated = updated.saturating_add(1);
+            }
+        }
+        updated
+    }
+
+    /// Records a parsed [`CompactReport`] outcome on `key` and refreshes its display name.
+    pub fn record_outcome(&mut self, key: &CacheKey, report: &CompactReport) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| &e.key == key) else {
+            return false;
+        };
+
+        let meta = &report.encounter;
+        let (boss_name, category) = resolve_encounter_display(
+            Some(&meta.name),
+            entry.species_id,
+            entry.boss_folder.as_deref(),
+        );
+        entry.boss_name = boss_name;
+        entry.category = category;
+        entry.outcome = Some(CachedOutcome {
+            encounter_name: meta.name.clone(),
+            mode: meta.mode,
+            success: meta.success,
+            duration_ms: meta.duration_ms,
+            wipe_hp_percent: meta.wipe_hp_percent,
+        });
+        true
+    }
+
+    /// Sets or clears the pin protection flag on `key`.
+    pub fn set_pinned(&mut self, key: &CacheKey, pinned: bool) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| &e.key == key) else {
+            return false;
+        };
+        entry.pinned = pinned;
+        true
+    }
+
+    pub fn filtered_entries<'a>(
+        &'a self,
+        filter: &ArchiveFilter,
+        now_unix_secs: u64,
+    ) -> Vec<&'a ArchiveEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| filter.matches(entry, now_unix_secs))
+            .collect()
+    }
+
+    /// Builds a mandatory dry-run cleanup plan for `filter` inside `logs_dir`.
+    /// Pinned logs and any symlink or path escaping canonical `logs_dir` are always skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if `logs_dir` cannot be canonicalized.
+    pub fn build_cleanup_plan(
+        &self,
+        logs_dir: &Path,
+        filter: &ArchiveFilter,
+        now_unix_secs: u64,
+    ) -> Result<CleanupPlan> {
+        let canonical_root =
+            fs::canonicalize(logs_dir).map_err(|err| MistLogError::io_path(logs_dir, err))?;
+
+        let mut targets = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut skipped_pinned_count = 0usize;
+        let mut skipped_outside_root_count = 0usize;
+
+        for entry in self.filtered_entries(filter, now_unix_secs) {
+            if entry.pinned {
+                skipped_pinned_count = skipped_pinned_count.saturating_add(1);
+                continue;
+            }
+
+            if validate_cleanup_target(&canonical_root, &entry.path).is_err() {
+                skipped_outside_root_count = skipped_outside_root_count.saturating_add(1);
+                continue;
+            }
+
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+            targets.push(CleanupTarget {
+                key: entry.key.clone(),
+                path: entry.path.clone(),
+                size_bytes: entry.size_bytes,
+                boss_name: entry.boss_name.clone(),
+            });
+        }
+
+        Ok(CleanupPlan {
+            logs_root: canonical_root,
+            targets,
+            total_bytes,
+            skipped_pinned_count,
+            skipped_outside_root_count,
+        })
+    }
+
+    /// Permanently deletes all validated targets in `plan`, leaving empty boss subfolders
+    /// untouched, and immediately purges deleted entries from both this index and `report_cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if `plan.logs_root` cannot be canonicalized or if
+    /// persisting the updated index or removing from `report_cache` fails.
+    pub fn execute_cleanup(
+        &mut self,
+        plan: &CleanupPlan,
+        report_cache: Option<&mut ReportCache>,
+    ) -> Result<CleanupReport> {
+        let canonical_root = fs::canonicalize(&plan.logs_root)
+            .map_err(|err| MistLogError::io_path(&plan.logs_root, err))?;
+
+        let mut report = CleanupReport::default();
+        let mut deleted_keys = HashSet::new();
+
+        for target in &plan.targets {
+            if self.get(&target.key).is_some_and(|entry| entry.pinned) {
+                report.failed.push(CleanupFailure {
+                    path: target.path.clone(),
+                    reason: "entry is pinned".to_owned(),
+                });
+                continue;
+            }
+
+            let canonical_target = match validate_cleanup_target(&canonical_root, &target.path) {
+                Ok(path) => path,
+                Err(reason) => {
+                    report.failed.push(CleanupFailure {
+                        path: target.path.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+            };
+
+            match fs::remove_file(&canonical_target) {
+                Ok(()) => {
+                    report.deleted_count = report.deleted_count.saturating_add(1);
+                    report.freed_bytes = report.freed_bytes.saturating_add(target.size_bytes);
+                    deleted_keys.insert(target.key.clone());
+                }
+                Err(err) => {
+                    report.failed.push(CleanupFailure {
+                        path: target.path.clone(),
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        if !deleted_keys.is_empty() {
+            self.entries
+                .retain(|entry| !deleted_keys.contains(&entry.key));
+            if let Some(cache) = report_cache {
+                for key in &deleted_keys {
+                    if cache.remove(key)? {
+                        report.cache_entries_removed =
+                            report.cache_entries_removed.saturating_add(1);
+                    }
+                }
+            }
+            self.save()?;
+        }
+
+        Ok(report)
+    }
+}
+
+fn validate_cleanup_target(
+    canonical_root: &Path,
+    candidate: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return Err("invalid file name".to_owned());
+    };
+    if detect_log_format(file_name).is_none() {
+        return Err("unsupported file extension".to_owned());
+    }
+
+    let symlink_meta =
+        fs::symlink_metadata(candidate).map_err(|err| format!("metadata failed: {err}"))?;
+    if symlink_meta.file_type().is_symlink() {
+        return Err("refusing to delete symlink".to_owned());
+    }
+    if !symlink_meta.file_type().is_file() {
+        return Err("target is not a regular file".to_owned());
+    }
+
+    let canonical_target =
+        fs::canonicalize(candidate).map_err(|err| format!("canonicalize failed: {err}"))?;
+    if canonical_target == canonical_root || !canonical_target.starts_with(canonical_root) {
+        return Err("target escapes logs directory".to_owned());
+    }
+
+    Ok(canonical_target)
+}
+
+fn sort_entries_newest_first(entries: &mut [ArchiveEntry]) {
+    entries.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| b.modified_unix_secs.cmp(&a.modified_unix_secs))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+fn temp_index_path(index_path: &Path) -> PathBuf {
+    let mut name = index_path.file_name().map_or_else(
+        || "archive_index.bin".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    name.push_str(".tmp");
+    index_path.with_file_name(name)
+}
+
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if cfg!(windows) && to.exists() => {
+            fs::remove_file(to)?;
+            fs::rename(from, to).map_err(|rename_err| {
+                tracing::error!(error = %rename_err, initial_error = %err, "failed atomic replace");
+                rename_err
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::Write;
+
+    use tempfile::tempdir;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+    use crate::log_index::LogEntry;
+    use crate::model::{CACHE_SCHEMA_VERSION, EncounterMeta, TimelineData};
+
+    fn write_zevtc(path: &Path, species_id: u16, extra_bytes: usize) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(b"EVTC");
+        hdr[4..12].copy_from_slice(b"20261201");
+        hdr[12] = 1;
+        let id = species_id.to_le_bytes();
+        hdr[13] = id[0];
+        hdr[14] = id[1];
+
+        let mut writer = ZipWriter::new(File::create(path).unwrap());
+        writer
+            .start_file("log.evtc", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&hdr).unwrap();
+        writer.write_all(&vec![0x11; extra_bytes]).unwrap();
+        writer.finish().unwrap();
+    }
+
+    fn sample_report(name: &str, success: bool, wipe_hp: Option<f32>) -> CompactReport {
+        CompactReport {
+            schema_version: CACHE_SCHEMA_VERSION,
+            encounter: EncounterMeta {
+                name: name.to_owned(),
+                trigger_id: 43488,
+                ei_log_id: 1,
+                mode: EncounterMode::Normal,
+                success,
+                targetless: false,
+                duration_ms: 120_000,
+                wipe_hp_percent: wipe_hp,
+                primary_target_name: Some(name.to_owned()),
+                time_start_std: "2026-12-01 20:00:00 +01:00".to_owned(),
+                arc_version: "EVTC20261201".to_owned(),
+                ei_version: "3.34".to_owned(),
+                recorded_by: "Tester".to_owned(),
+            },
+            players: Vec::new(),
+            phases: Vec::new(),
+            mechanics: Vec::new(),
+            deaths: Vec::new(),
+            timeline: TimelineData::default(),
+        }
+    }
+
+    #[test]
+    fn rescan_save_reload_and_preserves_pins_and_outcomes_after_cache_eviction() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let index_path = dir.path().join("archive_index.bin");
+        let cache_dir = dir.path().join("cache");
+
+        let ht_path = logs_dir
+            .join("The Dragonvoid (43488)")
+            .join("20261201-200000.zevtc");
+        let vg_path = logs_dir.join("Vale Guardian").join("20261202-200000.zevtc");
+        write_zevtc(&ht_path, 43488, 512);
+        write_zevtc(&vg_path, 15438, 512);
+
+        let mut index = ArchiveIndex::open(index_path.clone()).unwrap();
+        let stats1 = index.rescan(&logs_dir).unwrap();
+        assert_eq!(stats1.total_entries, 2);
+        assert_eq!(stats1.indexed_new, 2);
+        assert_eq!(stats1.reused_cached, 0);
+
+        let ht_key = index
+            .entries()
+            .iter()
+            .find(|e| e.species_id == Some(43488))
+            .unwrap()
+            .key
+            .clone();
+        assert_eq!(index.get(&ht_key).unwrap().boss_name, "Harvest Temple");
+        assert_eq!(
+            index.get(&ht_key).unwrap().category,
+            EncounterCategory::Strike
+        );
+
+        // Record outcome via ReportCache with max_entries=1, then evict it by adding another entry
+        let mut cache = ReportCache::open(cache_dir, 1, 10).unwrap();
+        let ht_log = scan_logs_dir(&logs_dir)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.path == ht_path)
+            .unwrap();
+        let vg_log: LogEntry = scan_logs_dir(&logs_dir)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.path == vg_path)
+            .unwrap();
+        let vg_key = CacheKey::from_log_entry(&vg_log);
+
+        cache
+            .put(
+                &ht_key,
+                &ht_log,
+                &sample_report("Harvest Temple CM", false, Some(82.5)),
+            )
+            .unwrap();
+        assert_eq!(index.sync_from_report_cache(&cache), 1);
+        assert!(index.set_pinned(&ht_key, true));
+
+        // Evict ht_key from ReportCache
+        cache
+            .put(
+                &vg_key,
+                &vg_log,
+                &sample_report("Vale Guardian", true, None),
+            )
+            .unwrap();
+        assert!(cache.get(&ht_key).unwrap().is_none());
+
+        // Save, reopen, rescan -> pinned and outcome MUST survive ReportCache eviction
+        index.save().unwrap();
+        let mut reloaded = ArchiveIndex::open(index_path).unwrap();
+        let stats2 = reloaded.rescan(&logs_dir).unwrap();
+        assert_eq!(stats2.reused_cached, 2);
+        assert_eq!(stats2.indexed_new, 0);
+        assert_eq!(reloaded.sync_from_report_cache(&cache), 1);
+
+        let ht = reloaded.get(&ht_key).unwrap();
+        assert!(ht.pinned);
+        assert_eq!(ht.boss_name, "Harvest Temple CM");
+        assert_eq!(ht.outcome.as_ref().unwrap().wipe_hp_percent, Some(82.5));
+        assert!(
+            reloaded
+                .get(&vg_key)
+                .unwrap()
+                .outcome
+                .as_ref()
+                .unwrap()
+                .success
+        );
+    }
+
+    #[test]
+    fn missing_logs_dir_preserves_existing_archive_entries() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let index_path = dir.path().join("archive_index.bin");
+        write_zevtc(
+            &logs_dir.join("VG").join("20261201-200000.zevtc"),
+            15438,
+            128,
+        );
+
+        let mut index = ArchiveIndex::open(index_path).unwrap();
+        assert_eq!(index.rescan(&logs_dir).unwrap().total_entries, 1);
+
+        let missing = dir.path().join("does_not_exist");
+        assert!(matches!(
+            index.rescan(&missing),
+            Err(MistLogError::LogsDirNotFound(_))
+        ));
+        assert_eq!(index.entries().len(), 1);
+    }
+
+    #[test]
+    fn filters_entries_and_executes_guarded_cleanup_preserving_pins_and_subfolders() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let index_path = dir.path().join("archive_index.bin");
+        let cache_dir = dir.path().join("cache");
+
+        let boss_dir = logs_dir.join("Cerus");
+        let pinned_path = boss_dir.join("20261201-190000.zevtc");
+        let wipe_path = boss_dir.join("20261201-200000.zevtc");
+        let kill_path = boss_dir.join("20261201-210000.zevtc");
+        write_zevtc(&pinned_path, 25989, 256);
+        write_zevtc(&wipe_path, 25989, 256);
+        write_zevtc(&kill_path, 25989, 256);
+
+        let mut index = ArchiveIndex::open(index_path).unwrap();
+        index.rescan(&logs_dir).unwrap();
+
+        let scanned = scan_logs_dir(&logs_dir).unwrap();
+        let mut cache = ReportCache::open(cache_dir, 10, 10).unwrap();
+
+        for log in &scanned {
+            let key = CacheKey::from_log_entry(log);
+            if log.path == pinned_path {
+                let r = sample_report("Temple of Febe", false, Some(90.0));
+                cache.put(&key, log, &r).unwrap();
+                index.record_outcome(&key, &r);
+                index.set_pinned(&key, true);
+            } else if log.path == wipe_path {
+                let r = sample_report("Temple of Febe", false, Some(80.0));
+                cache.put(&key, log, &r).unwrap();
+                index.record_outcome(&key, &r);
+            } else {
+                let r = sample_report("Temple of Febe", true, None);
+                cache.put(&key, log, &r).unwrap();
+                index.record_outcome(&key, &r);
+            }
+        }
+
+        let filter = ArchiveFilter {
+            category: Some(EncounterCategory::Strike),
+            outcome: OutcomeFilter::WipeHpAtLeast(75.0),
+            ..ArchiveFilter::default()
+        };
+        let plan = index
+            .build_cleanup_plan(&logs_dir, &filter, u64::MAX)
+            .unwrap();
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].path, wipe_path);
+        assert_eq!(plan.skipped_pinned_count, 1);
+        assert_eq!(plan.skipped_outside_root_count, 0);
+
+        let report = index.execute_cleanup(&plan, Some(&mut cache)).unwrap();
+        assert_eq!(report.deleted_count, 1);
+        assert_eq!(report.cache_entries_removed, 1);
+        assert_eq!(report.failed, [] as [CleanupFailure; 0]);
+
+        assert!(!wipe_path.exists());
+        assert!(pinned_path.exists());
+        assert!(kill_path.exists());
+        assert!(boss_dir.exists(), "empty/parent boss subfolder must remain");
+        assert_eq!(index.entries().len(), 2);
+        assert_eq!(cache.list_entries().len(), 2);
+    }
+
+    #[test]
+    fn cleanup_plan_and_execute_reject_paths_escaping_logs_root() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let outside_file = dir.path().join("secret.zevtc");
+        write_zevtc(&outside_file, 15438, 128);
+
+        let mut index = ArchiveIndex::empty(dir.path().join("archive_index.bin"));
+        let key = CacheKey::from_parts("outside", 128, 100);
+        index.entries.push(ArchiveEntry {
+            key: key.clone(),
+            path: outside_file.clone(),
+            boss_folder: None,
+            timestamp: None,
+            modified_unix_secs: 100,
+            size_bytes: 128,
+            format: LogFormat::Zevtc,
+            evtc_date: Some("20261201".to_owned()),
+            revision: Some(1),
+            species_id: Some(15438),
+            boss_name: "Vale Guardian".to_owned(),
+            category: EncounterCategory::Raid,
+            pinned: false,
+            outcome: None,
+        });
+
+        let plan = index
+            .build_cleanup_plan(&logs_dir, &ArchiveFilter::default(), 200)
+            .unwrap();
+        assert_eq!(plan.targets, [] as [CleanupTarget; 0]);
+        assert_eq!(plan.skipped_outside_root_count, 1);
+
+        // Even if a caller hand-crafts a malicious CleanupPlan, execute_cleanup still refuses.
+        let forged = CleanupPlan {
+            logs_root: fs::canonicalize(&logs_dir).unwrap(),
+            targets: vec![CleanupTarget {
+                key,
+                path: outside_file.clone(),
+                size_bytes: 128,
+                boss_name: "Vale Guardian".to_owned(),
+            }],
+            total_bytes: 128,
+            skipped_pinned_count: 0,
+            skipped_outside_root_count: 0,
+        };
+        let report = index.execute_cleanup(&forged, None).unwrap();
+        assert_eq!(report.deleted_count, 0);
+        assert_eq!(report.failed.len(), 1);
+        assert!(outside_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_plan_rejects_symlinks_pointing_outside_root() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let outside_file = dir.path().join("outside.zevtc");
+        write_zevtc(&outside_file, 15438, 128);
+        let link_path = logs_dir.join("link.zevtc");
+        std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
+
+        let mut index = ArchiveIndex::empty(dir.path().join("archive_index.bin"));
+        index.entries.push(ArchiveEntry {
+            key: CacheKey::from_parts("link", 128, 100),
+            path: link_path.clone(),
+            boss_folder: None,
+            timestamp: None,
+            modified_unix_secs: 100,
+            size_bytes: 128,
+            format: LogFormat::Zevtc,
+            evtc_date: None,
+            revision: None,
+            species_id: None,
+            boss_name: "Link".to_owned(),
+            category: EncounterCategory::Other,
+            pinned: false,
+            outcome: None,
+        });
+
+        let plan = index
+            .build_cleanup_plan(&logs_dir, &ArchiveFilter::default(), 200)
+            .unwrap();
+        assert_eq!(plan.targets, [] as [CleanupTarget; 0]);
+        assert_eq!(plan.skipped_outside_root_count, 1);
+        assert!(outside_file.exists());
+        assert!(link_path.exists());
+    }
+}
