@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::ErrorKind;
@@ -247,6 +247,56 @@ impl ReportCache {
                 .then_with(|| a.key.as_str().cmp(b.key.as_str()))
         });
         items
+    }
+
+    pub(crate) fn index_path(&self) -> &Path {
+        &self.index_path
+    }
+
+    /// Removes multiple cached report entries and flushes `index.json` once.
+    ///
+    /// Returns the number of indexed entries removed. If any payload deletion or the index flush
+    /// fails, the first error is returned after attempting to delete the remaining payloads and
+    /// flushing the updated index when possible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if deleting any payload fails with an error other than
+    /// `NotFound`, or [`MistLogError::IoPath`] / [`MistLogError::Json`] if persisting `index.json`
+    /// fails.
+    pub fn remove_many(&mut self, keys: &HashSet<CacheKey>) -> Result<usize> {
+        let mut removed = 0usize;
+        let mut first_err: Option<MistLogError> = None;
+
+        for key in keys {
+            if self.index.entries.remove(key).is_none() {
+                continue;
+            }
+            removed = removed.saturating_add(1);
+
+            let bin_path = self.report_path(key);
+            match fs::remove_file(&bin_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(MistLogError::io_path(&bin_path, err));
+                    }
+                }
+            }
+        }
+
+        if removed > 0
+            && let Err(err) = self.save_index()
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(removed)
     }
 
     /// Removes a single cached report entry and deletes its `.bin` payload if present.
@@ -670,5 +720,38 @@ mod tests {
 
         let reopened = ReportCache::open(dir.path().to_path_buf(), 10, 10).unwrap();
         assert_eq!(reopened.list_entries(), [] as [&CacheIndexEntry; 0]);
+    }
+
+    #[test]
+    fn remove_many_deletes_matching_payloads_and_keeps_others() {
+        let dir = tempdir().unwrap();
+        let mut cache = ReportCache::open(dir.path().to_path_buf(), 10, 10).unwrap();
+        let e1 = sample_entry("one");
+        let e2 = sample_entry("two");
+        let e3 = sample_entry("three");
+        let k1 = CacheKey::from_log_entry(&e1);
+        let k2 = CacheKey::from_log_entry(&e2);
+        let k3 = CacheKey::from_log_entry(&e3);
+        let missing = CacheKey::from_parts("missing", 1, 1);
+
+        cache
+            .put_at(&k1, &e1, &sample_report("One", 1), 10)
+            .unwrap();
+        cache
+            .put_at(&k2, &e2, &sample_report("Two", 2), 20)
+            .unwrap();
+        cache
+            .put_at(&k3, &e3, &sample_report("Three", 3), 30)
+            .unwrap();
+
+        let keys = HashSet::from([k1.clone(), k3.clone(), missing]);
+        assert_eq!(cache.remove_many(&keys).unwrap(), 2);
+        assert!(!cache.report_path(&k1).exists());
+        assert!(cache.report_path(&k2).exists());
+        assert!(!cache.report_path(&k3).exists());
+
+        let reopened = ReportCache::open(dir.path().to_path_buf(), 10, 10).unwrap();
+        assert_eq!(reopened.list_entries().len(), 1);
+        assert_eq!(reopened.list_entries()[0].key, k2);
     }
 }

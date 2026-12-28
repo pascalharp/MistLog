@@ -1,4 +1,3 @@
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -7,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
+use tokio::fs;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -153,34 +153,54 @@ impl EiRunner {
         external_scripts_dir: Option<&Path>,
         cancel: CancellationToken,
     ) -> Result<PathBuf> {
-        fs::create_dir_all(out_dir).map_err(|err| MistLogError::io_path(out_dir, err))?;
+        fs::create_dir_all(out_dir)
+            .await
+            .map_err(|err| MistLogError::io_path(out_dir, err))?;
         if let Some(scripts_dir) = external_scripts_dir {
             fs::create_dir_all(scripts_dir)
+                .await
                 .map_err(|err| MistLogError::io_path(scripts_dir, err))?;
         }
-        let conf_dir = self.create_temp_dir()?;
+        let conf_dir = self.create_temp_dir().await?;
         let conf_path = conf_dir.join("local_html.conf");
         let conf_text = render_conf(&EiConfMode::LocalHtml {
-            out_dir: out_dir.to_path_buf(),
+            out_dir: conf_dir.clone(),
             parse_combat_replay,
             external_scripts_dir: external_scripts_dir.map(Path::to_path_buf),
             memory_limit_mb: self.memory_limit_mb,
         });
-        fs::write(&conf_path, conf_text).map_err(|err| MistLogError::io_path(&conf_path, err))?;
+        if let Err(err) = fs::write(&conf_path, conf_text).await {
+            let _ = fs::remove_dir_all(&conf_dir).await;
+            return Err(MistLogError::io_path(&conf_path, err));
+        }
 
-        let result = self
-            .run_once(log_path, &conf_path, out_dir, "html", cancel)
-            .await;
-        let _ = fs::remove_dir_all(&conf_dir);
-        result.map(|artifacts| artifacts.output_path)
+        let result = match self
+            .run_once(log_path, &conf_path, &conf_dir, "html", cancel)
+            .await
+        {
+            Ok(artifacts) => match artifacts.output_path.file_name() {
+                Some(file_name) => {
+                    let final_path = out_dir.join(file_name);
+                    move_file_async(&artifacts.output_path, &final_path)
+                        .await
+                        .map(|()| final_path)
+                }
+                None => Err(MistLogError::EiOutputMissing(conf_dir.clone())),
+            },
+            Err(err) => Err(err),
+        };
+        let _ = fs::remove_dir_all(&conf_dir).await;
+        result
     }
 
-    fn create_temp_dir(&self) -> Result<PathBuf> {
+    async fn create_temp_dir(&self) -> Result<PathBuf> {
         let id = NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed);
         let dir = self
             .work_root
             .join(format!("run-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|err| MistLogError::io_path(&dir, err))?;
+        fs::create_dir_all(&dir)
+            .await
+            .map_err(|err| MistLogError::io_path(&dir, err))?;
         Ok(dir)
     }
 
@@ -242,11 +262,17 @@ impl EiRunner {
             });
         }
 
-        let output_path = processed
-            .as_ref()
-            .and_then(|res| pick_generated_file(&res.generated_files, expected_ext))
-            .or_else(|| find_output_by_extension(out_dir, expected_ext))
-            .ok_or_else(|| MistLogError::EiOutputMissing(out_dir.to_path_buf()))?;
+        let output_path = if let Some(res) = processed.as_ref() {
+            pick_generated_file(&res.generated_files, expected_ext).await
+        } else {
+            None
+        };
+        let output_path = match output_path {
+            Some(path) => path,
+            None => find_output_by_extension(out_dir, expected_ext)
+                .await
+                .ok_or_else(|| MistLogError::EiOutputMissing(out_dir.to_path_buf()))?,
+        };
 
         let (elapsed_ms, status) =
             processed.map_or_else(|| (0, "ok".to_owned()), |res| (res.elapsed, res.status));
@@ -266,15 +292,15 @@ impl LogParser for EiRunner {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<RawJsonOutput>> + Send + 'a>> {
         Box::pin(async move {
-            let temp_dir = self.create_temp_dir()?;
+            let temp_dir = self.create_temp_dir().await?;
             let conf_path = temp_dir.join("fast_json.conf");
             let conf_text = render_conf(&EiConfMode::FastJson {
                 out_dir: temp_dir.clone(),
                 memory_limit_mb: self.memory_limit_mb,
             });
 
-            if let Err(err) = fs::write(&conf_path, conf_text) {
-                let _ = fs::remove_dir_all(&temp_dir);
+            if let Err(err) = fs::write(&conf_path, conf_text).await {
+                let _ = fs::remove_dir_all(&temp_dir).await;
                 return Err(MistLogError::io_path(&conf_path, err));
             }
 
@@ -284,7 +310,7 @@ impl LogParser for EiRunner {
             {
                 Ok(artifacts) => artifacts,
                 Err(err) => {
-                    let _ = fs::remove_dir_all(&temp_dir);
+                    let _ = fs::remove_dir_all(&temp_dir).await;
                     return Err(err);
                 }
             };
@@ -299,24 +325,40 @@ impl LogParser for EiRunner {
     }
 }
 
-fn pick_generated_file(generated: &[String], expected_ext: &str) -> Option<PathBuf> {
-    generated.iter().find_map(|raw| {
+async fn move_file_async(from: &Path, to: &Path) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    if fs::rename(from, to).await.is_err() {
+        fs::copy(from, to)
+            .await
+            .map_err(|err| MistLogError::io_path(to, err))?;
+        let _ = fs::remove_file(from).await;
+    }
+    Ok(())
+}
+
+async fn pick_generated_file(generated: &[String], expected_ext: &str) -> Option<PathBuf> {
+    for raw in generated {
         let path = PathBuf::from(raw);
         let matches = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext));
-        (matches && path.is_file()).then_some(path)
-    })
+        if matches && fs::metadata(&path).await.is_ok_and(|meta| meta.is_file()) {
+            return Some(path);
+        }
+    }
+    None
 }
 
-fn find_output_by_extension(out_dir: &Path, expected_ext: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(out_dir).ok()?;
-    for entry in entries.flatten() {
+async fn find_output_by_extension(out_dir: &Path, expected_ext: &str) -> Option<PathBuf> {
+    let mut entries = fs::read_dir(out_dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext))
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext))
+            && entry.file_type().await.is_ok_and(|ft| ft.is_file())
         {
             return Some(path);
         }
@@ -326,6 +368,8 @@ fn find_output_by_extension(out_dir: &Path, expected_ext: &str) -> Option<PathBu
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::tempdir;
 
     use super::*;
@@ -540,6 +584,69 @@ printf 'Processed - {"fileName":"%s","parsed":true,"reason":"NotApplicable","sta
             .await
             .unwrap_err();
         assert!(matches!(err, MistLogError::Cancelled));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn generate_local_html_isolates_output_creates_scripts_dir_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let out_dir = dir.path().join("html_out");
+        let scripts_dir = dir.path().join("html_scripts");
+        let work_dir = dir.path().join("work");
+        let log_file = dir.path().join("sample.zevtc");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(&log_file, b"stub").unwrap();
+        // Pre-populate shared output dir with an unrelated stale HTML report.
+        fs::write(out_dir.join("stale.html"), b"<html>stale</html>").unwrap();
+
+        let fake_cli = dir.path().join("fake-html-ei.sh");
+        fs::write(
+            &fake_cli,
+            r#"#!/bin/sh
+CONF="$2"
+OUT="$(grep '^OutLocation=' "$CONF" | cut -d= -f2-)"
+SCRIPTS="$(grep '^HtmlExternalScriptsPath=' "$CONF" | cut -d= -f2-)"
+test -n "$SCRIPTS" || exit 11
+printf '<html>fresh</html>' > "$OUT/fresh.html"
+printf 'Processed - {"fileName":"sample.zevtc","parsed":true,"reason":"NotApplicable","status":"OK","generatedFiles":[],"elapsed":12}\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = EiRunner::new(fake_cli, work_dir.clone(), 2048);
+        let generated = runner
+            .generate_local_html(
+                &log_file,
+                &out_dir,
+                true,
+                Some(&scripts_dir),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(generated, out_dir.join("fresh.html"));
+        assert_eq!(
+            fs::read_to_string(&generated).unwrap(),
+            "<html>fresh</html>"
+        );
+        assert!(scripts_dir.is_dir());
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+
+        // Failure case also cleans up temp conf_dir.
+        let fail_cli = dir.path().join("fail-html-ei.sh");
+        fs::write(&fail_cli, "#!/bin/sh\necho boom >&2\nexit 7\n").unwrap();
+        fs::set_permissions(&fail_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let fail_runner = EiRunner::new(fail_cli, work_dir.clone(), 2048);
+        let err = fail_runner
+            .generate_local_html(&log_file, &out_dir, false, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MistLogError::EiProcessFailed { .. }));
         assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
     }
 }

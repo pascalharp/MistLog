@@ -351,7 +351,6 @@ fn looks_like_missing_dotnet(text: &str) -> bool {
         || lower.contains("hostfxr")
         || lower.contains("microsoft.netcore.app")
         || lower.contains("dotnet")
-        || lower.contains("10.0")
 }
 
 pub(crate) fn default_executable_path(ei_dir: &Path) -> PathBuf {
@@ -578,5 +577,18 @@ mod tests {
             mgr.probe_health(&crash_cfg).await,
             EiRuntimeStatus::LaunchFailed { details } if details.contains("corrupt binary")
         ));
+    }
+
+    #[test]
+    fn looks_like_missing_dotnet_does_not_match_bare_version_numbers() {
+        assert!(!looks_like_missing_dotnet(
+            "Windows NT 10.0.22631 access denied"
+        ));
+        assert!(looks_like_missing_dotnet(
+            "You must install .NET to run this application"
+        ));
+        assert!(looks_like_missing_dotnet("Failed to load hostfxr.dll"));
+        assert!(looks_like_missing_dotnet("Microsoft.NETCore.App not found"));
+        assert!(looks_like_missing_dotnet("dotnet runtime unavailable"));
     }
 }

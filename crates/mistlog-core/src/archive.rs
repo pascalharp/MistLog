@@ -124,17 +124,13 @@ impl ArchiveFilter {
             .map(str::trim)
             .filter(|q| !q.is_empty())
         {
-            let needle = query.to_ascii_lowercase();
-            let in_boss = entry.boss_name.to_ascii_lowercase().contains(&needle);
+            let in_boss = contains_ascii_case_insensitive(&entry.boss_name, query);
             let in_folder = entry
                 .boss_folder
                 .as_deref()
-                .is_some_and(|f| f.to_ascii_lowercase().contains(&needle));
-            let in_path = entry
-                .path
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains(&needle);
+                .is_some_and(|f| contains_ascii_case_insensitive(f, query));
+            let path_lossy = entry.path.to_string_lossy();
+            let in_path = contains_ascii_case_insensitive(&path_lossy, query);
             if !in_boss && !in_folder && !in_path {
                 return false;
             }
@@ -142,6 +138,20 @@ impl ArchiveFilter {
 
         true
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    if needle_bytes.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
 }
 
 fn matches_outcome(filter: OutcomeFilter, outcome: Option<&CachedOutcome>) -> bool {
@@ -192,6 +202,12 @@ pub struct CleanupReport {
 struct ArchiveStore {
     schema_version: u32,
     entries: Vec<ArchiveEntry>,
+}
+
+#[derive(Serialize)]
+struct ArchiveStoreRef<'a> {
+    schema_version: u32,
+    entries: &'a [ArchiveEntry],
 }
 
 impl Default for ArchiveStore {
@@ -291,12 +307,11 @@ impl ArchiveIndex {
             fs::create_dir_all(parent).map_err(|err| MistLogError::io_path(parent, err))?;
         }
 
-        let store = ArchiveStore {
+        let encoded = postcard::to_stdvec(&ArchiveStoreRef {
             schema_version: ARCHIVE_SCHEMA_VERSION,
-            entries: self.entries.clone(),
-        };
-        let encoded = postcard::to_stdvec(&store)
-            .map_err(|err| MistLogError::CacheCodec(format!("archive encode failed: {err}")))?;
+            entries: &self.entries,
+        })
+        .map_err(|err| MistLogError::CacheCodec(format!("archive encode failed: {err}")))?;
 
         let tmp_path = temp_index_path(&self.index_path);
         fs::write(&tmp_path, encoded).map_err(|err| MistLogError::io_path(&tmp_path, err))?;
@@ -525,7 +540,8 @@ impl ArchiveIndex {
     /// # Errors
     ///
     /// Returns [`MistLogError::IoPath`] if `plan.logs_root` cannot be canonicalized or if
-    /// persisting the updated index or removing from either cache fails.
+    /// persisting the updated archive index fails. Secondary report/HTML cache purge errors are
+    /// logged and recorded in [`CleanupReport::failed`] without discarding the cleanup report.
     pub fn execute_cleanup(
         &mut self,
         plan: &CleanupPlan,
@@ -576,22 +592,38 @@ impl ArchiveIndex {
         if !deleted_keys.is_empty() {
             self.entries
                 .retain(|entry| !deleted_keys.contains(&entry.key));
+            let save_res = self.save();
             if let Some(cache) = report_cache {
-                for key in &deleted_keys {
-                    if cache.remove(key)? {
-                        report.cache_entries_removed =
-                            report.cache_entries_removed.saturating_add(1);
+                match cache.remove_many(&deleted_keys) {
+                    Ok(removed) => report.cache_entries_removed = removed,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to purge report cache entries during archive cleanup"
+                        );
+                        report.failed.push(CleanupFailure {
+                            path: cache.index_path().to_path_buf(),
+                            reason: format!("report cache purge failed: {err}"),
+                        });
                     }
                 }
             }
             if let Some(cache) = html_cache {
-                for key in &deleted_keys {
-                    if cache.remove(key)? {
-                        report.html_entries_removed = report.html_entries_removed.saturating_add(1);
+                match cache.remove_many(&deleted_keys) {
+                    Ok(removed) => report.html_entries_removed = removed,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to purge HTML cache entries during archive cleanup"
+                        );
+                        report.failed.push(CleanupFailure {
+                            path: cache.index_path().to_path_buf(),
+                            reason: format!("HTML cache purge failed: {err}"),
+                        });
                     }
                 }
             }
-            self.save()?;
+            save_res?;
         }
 
         Ok(report)
@@ -646,17 +678,7 @@ fn temp_index_path(index_path: &Path) -> PathBuf {
 }
 
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(err) if cfg!(windows) && to.exists() => {
-            fs::remove_file(to)?;
-            fs::rename(from, to).map_err(|rename_err| {
-                tracing::error!(error = %rename_err, initial_error = %err, "failed atomic replace");
-                rename_err
-            })
-        }
-        Err(err) => Err(err),
-    }
+    fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -994,5 +1016,119 @@ mod tests {
         assert_eq!(plan.skipped_outside_root_count, 1);
         assert!(outside_file.exists());
         assert!(link_path.exists());
+    }
+
+    #[test]
+    fn filter_matches_age_size_search_and_pin_predicates() {
+        let now = 20 * SECONDS_PER_DAY;
+        let entry = ArchiveEntry {
+            key: CacheKey::from_parts("filter", 2048, now - 10 * SECONDS_PER_DAY),
+            path: PathBuf::from("cbtlogs/Cerus_Folder/20261201-200000.zevtc"),
+            boss_folder: Some("TempleOfFebe".to_owned()),
+            timestamp: None,
+            modified_unix_secs: now - 10 * SECONDS_PER_DAY,
+            size_bytes: 2 * 1024 * 1024,
+            format: LogFormat::Zevtc,
+            evtc_date: Some("20261201".to_owned()),
+            revision: Some(1),
+            species_id: Some(25989),
+            boss_name: "Temple of Febe".to_owned(),
+            category: EncounterCategory::Strike,
+            pinned: true,
+            outcome: None,
+        };
+
+        let age_match = ArchiveFilter {
+            older_than_days: Some(10),
+            ..ArchiveFilter::default()
+        };
+        assert!(age_match.matches(&entry, now));
+        let age_miss = ArchiveFilter {
+            older_than_days: Some(11),
+            ..ArchiveFilter::default()
+        };
+        assert!(!age_miss.matches(&entry, now));
+
+        let size_match = ArchiveFilter {
+            larger_than_mb: Some(2),
+            smaller_than_kb: Some(2048),
+            ..ArchiveFilter::default()
+        };
+        assert!(size_match.matches(&entry, now));
+        let size_too_small = ArchiveFilter {
+            smaller_than_kb: Some(2047),
+            ..ArchiveFilter::default()
+        };
+        assert!(!size_too_small.matches(&entry, now));
+        let size_too_large = ArchiveFilter {
+            larger_than_mb: Some(3),
+            ..ArchiveFilter::default()
+        };
+        assert!(!size_too_large.matches(&entry, now));
+
+        for needle in ["TEMPLE", "offebe", "cerus_folder"] {
+            let f = ArchiveFilter {
+                search: Some(format!("  {needle}  ")),
+                ..ArchiveFilter::default()
+            };
+            assert!(f.matches(&entry, now), "expected match for '{needle}'");
+        }
+        let search_miss = ArchiveFilter {
+            search: Some("dhuum".to_owned()),
+            ..ArchiveFilter::default()
+        };
+        assert!(!search_miss.matches(&entry, now));
+
+        let pin_filter = ArchiveFilter {
+            only_pinned: true,
+            ..ArchiveFilter::default()
+        };
+        assert!(pin_filter.matches(&entry, now));
+        let mut unpinned = entry;
+        unpinned.pinned = false;
+        assert!(!pin_filter.matches(&unpinned, now));
+    }
+
+    #[test]
+    fn execute_cleanup_saves_index_even_when_cache_purge_fails() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let index_path = dir.path().join("archive_index.bin");
+        let cache_dir = dir.path().join("cache");
+        let log_path = logs_dir.join("VG").join("20261201-200000.zevtc");
+        write_zevtc(&log_path, 15438, 256);
+
+        let mut index = ArchiveIndex::open(index_path.clone()).unwrap();
+        index.rescan(&logs_dir).unwrap();
+        let log_entry = scan_logs_dir(&logs_dir).unwrap().remove(0);
+        let key = CacheKey::from_log_entry(&log_entry);
+
+        let mut cache = ReportCache::open(cache_dir, 10, 10).unwrap();
+        cache
+            .put(
+                &key,
+                &log_entry,
+                &sample_report("Vale Guardian", false, Some(50.0)),
+            )
+            .unwrap();
+
+        // Force cache.save_index() to fail by turning index.json.tmp into a directory.
+        let tmp_blocker = cache.index_path().with_file_name("index.json.tmp");
+        fs::create_dir_all(&tmp_blocker).unwrap();
+
+        let plan = index
+            .build_cleanup_plan(&logs_dir, &ArchiveFilter::default(), u64::MAX)
+            .unwrap();
+        let report = index
+            .execute_cleanup(&plan, Some(&mut cache), None)
+            .unwrap();
+
+        assert_eq!(report.deleted_count, 1);
+        assert_eq!(report.cache_entries_removed, 0);
+        assert_eq!(report.failed.len(), 1);
+        assert!(!log_path.exists());
+
+        let reloaded = ArchiveIndex::open(index_path).unwrap();
+        assert_eq!(reloaded.entries(), [] as [ArchiveEntry; 0]);
     }
 }

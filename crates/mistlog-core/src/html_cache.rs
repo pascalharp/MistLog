@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ pub struct HtmlCache {
 
 impl HtmlCache {
     /// Opens or initializes an HTML cache rooted at `cache_root` with an LRU size cap of
-    /// `max_mb` megabytes.
+    /// `max_mb` megabytes. Passing `0` disables size-based eviction (unlimited).
     ///
     /// # Errors
     ///
@@ -180,6 +180,56 @@ impl HtmlCache {
         Ok(dest)
     }
 
+    pub(crate) fn index_path(&self) -> &Path {
+        &self.index_path
+    }
+
+    /// Removes multiple cached HTML entries and flushes `html_index.json` once.
+    ///
+    /// Returns the number of indexed entries removed. If any file deletion or the index flush
+    /// fails, the first error is returned after attempting to delete the remaining files and
+    /// flushing the updated index when possible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if deleting any file fails with an error other than
+    /// `NotFound`, or [`MistLogError::IoPath`] / [`MistLogError::Json`] if persisting
+    /// `html_index.json` fails.
+    pub fn remove_many(&mut self, keys: &HashSet<CacheKey>) -> Result<usize> {
+        let mut removed = 0usize;
+        let mut first_err: Option<MistLogError> = None;
+
+        for key in keys {
+            if self.index.entries.remove(key).is_none() {
+                continue;
+            }
+            removed = removed.saturating_add(1);
+
+            let path = self.entry_path(key);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(MistLogError::io_path(&path, err));
+                    }
+                }
+            }
+        }
+
+        if removed > 0
+            && let Err(err) = self.save_index()
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(removed)
+    }
+
     /// Removes a single cached HTML entry and deletes its `.html` file if present.
     ///
     /// # Errors
@@ -231,6 +281,9 @@ impl HtmlCache {
     }
 
     fn evict_over_cap(&mut self, keep_key: &CacheKey) -> Result<()> {
+        if self.max_bytes == 0 {
+            return Ok(());
+        }
         while self.total_bytes() > self.max_bytes {
             let victim = self
                 .index
@@ -288,14 +341,7 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(_err) if cfg!(windows) && to.exists() => {
-            fs::remove_file(to)?;
-            fs::rename(from, to)
-        }
-        Err(err) => Err(err),
-    }
+    fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -365,5 +411,52 @@ mod tests {
         cache.clear().unwrap();
         assert!(cache.is_empty());
         assert!(shared_css.is_file(), "html_scripts must survive clear()");
+    }
+
+    #[test]
+    fn max_mb_zero_disables_lru_eviction() {
+        let dir = tempdir().unwrap();
+        let mut cache = HtmlCache::open(dir.path(), 0).unwrap();
+
+        let k1 = CacheKey::from_parts("u1", 1, 1);
+        let k2 = CacheKey::from_parts("u2", 1, 2);
+        let src1 = dir.path().join("u1.html");
+        let src2 = dir.path().join("u2.html");
+        fs::write(&src1, b"<html>1</html>").unwrap();
+        fs::write(&src2, b"<html>2</html>").unwrap();
+
+        cache.put_file(&k1, &src1).unwrap();
+        cache.put_file(&k2, &src2).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k1).unwrap().is_some());
+        assert!(cache.get(&k2).unwrap().is_some());
+    }
+
+    #[test]
+    fn remove_many_deletes_selected_entries_and_persists_once() {
+        let dir = tempdir().unwrap();
+        let mut cache = HtmlCache::open(dir.path(), 10).unwrap();
+
+        let k1 = CacheKey::from_parts("r1", 1, 1);
+        let k2 = CacheKey::from_parts("r2", 1, 2);
+        let k3 = CacheKey::from_parts("r3", 1, 3);
+        let unknown = CacheKey::from_parts("rx", 1, 4);
+
+        for (name, key) in [("r1", &k1), ("r2", &k2), ("r3", &k3)] {
+            let src = dir.path().join(format!("{name}.html"));
+            fs::write(&src, b"<html>ok</html>").unwrap();
+            cache.put_file(key, &src).unwrap();
+        }
+
+        let removed = cache
+            .remove_many(&HashSet::from([k1.clone(), k3.clone(), unknown]))
+            .unwrap();
+        assert_eq!(removed, 2);
+
+        let mut reopened = HtmlCache::open(dir.path(), 10).unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened.get(&k1).unwrap().is_none());
+        assert!(reopened.get(&k2).unwrap().is_some());
+        assert!(reopened.get(&k3).unwrap().is_none());
     }
 }
