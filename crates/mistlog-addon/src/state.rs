@@ -706,7 +706,12 @@ impl EngineContext {
         let use_external_scripts = self.config.html_external_scripts;
         let cache_root = self.addon_dir.join("cache");
         let html_out_dir = cache_root.join("html_tmp");
-        let scripts_dir = use_external_scripts.then(|| cache_root.join("html_scripts"));
+        let scripts_dir = use_external_scripts.then(|| {
+            lock_unpoisoned(&html_cache).as_ref().map_or_else(
+                || cache_root.join("html").join("scripts"),
+                |cache| cache.scripts_dir().to_path_buf(),
+            )
+        });
 
         tokio::spawn(async move {
             let runner = EiRunner::new(executable, work_dir, memory_limit_mb);

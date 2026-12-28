@@ -70,7 +70,7 @@ MemoryLimit={memory_limit_mb}\n",
                 || "HtmlExternalScripts=false\n".to_owned(),
                 |dir| {
                     format!(
-                        "HtmlExternalScripts=true\nHtmlExternalScriptsPath={}\n",
+                        "HtmlExternalScripts=true\nHtmlExternalScriptsPath={}\nHtmlExternalScriptsCdn=./scripts\n",
                         dir.display()
                     )
                 },
@@ -408,6 +408,7 @@ mod tests {
         assert!(conf_ext.contains("OutLocation=/tmp/ei_html\n"));
         assert!(conf_ext.contains("HtmlExternalScripts=true\n"));
         assert!(conf_ext.contains("HtmlExternalScriptsPath=/tmp/ei_scripts\n"));
+        assert!(conf_ext.contains("HtmlExternalScriptsCdn=./scripts\n"));
         assert!(conf_ext.contains("MemoryLimit=1024\n"));
 
         let conf_embedded = render_conf(&EiConfMode::LocalHtml {
@@ -419,6 +420,7 @@ mod tests {
         assert!(conf_embedded.contains("ParseCombatReplay=false\n"));
         assert!(conf_embedded.contains("HtmlExternalScripts=false\n"));
         assert!(!conf_embedded.contains("HtmlExternalScriptsPath="));
+        assert!(!conf_embedded.contains("HtmlExternalScriptsCdn="));
     }
 
     #[test]

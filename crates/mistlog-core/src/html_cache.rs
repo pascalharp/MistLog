@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::cache::CacheKey;
 use crate::error::{MistLogError, Result};
 
-const HTML_CACHE_SCHEMA_VERSION: u32 = 1;
+const HTML_CACHE_SCHEMA_VERSION: u32 = 2;
 const HTML_DIR_NAME: &str = "html";
-const HTML_SCRIPTS_DIR_NAME: &str = "html_scripts";
+const HTML_SCRIPTS_DIR_NAME: &str = "scripts";
 const HTML_INDEX_FILE_NAME: &str = "html_index.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ impl Default for HtmlCacheIndex {
 
 /// LRU disk cache for generated Elite Insights offline HTML reports.
 ///
-/// Shared external JS/CSS assets live in `html_scripts/` and are never evicted by LRU cleanup.
+/// Shared external JS/CSS assets live in `html/scripts/` and are never evicted by LRU cleanup.
 ///
 /// # Examples
 ///
@@ -78,7 +78,7 @@ impl HtmlCache {
     /// the index fails.
     pub fn open(cache_root: &Path, max_mb: u64) -> Result<Self> {
         let html_dir = cache_root.join(HTML_DIR_NAME);
-        let scripts_dir = cache_root.join(HTML_SCRIPTS_DIR_NAME);
+        let scripts_dir = html_dir.join(HTML_SCRIPTS_DIR_NAME);
         let index_path = cache_root.join(HTML_INDEX_FILE_NAME);
 
         fs::create_dir_all(&html_dir).map_err(|err| MistLogError::io_path(&html_dir, err))?;
@@ -270,19 +270,40 @@ impl HtmlCache {
         Ok(true)
     }
 
-    /// Deletes all cached `.html` files while preserving the shared `html_scripts/` directory.
+    /// Deletes all cached `.html` files while preserving the shared `html/scripts/` directory.
     ///
     /// # Errors
     ///
-    /// Returns [`MistLogError::IoPath`] if removing or recreating `html_dir` fails, or
-    /// [`MistLogError::Json`] if persisting `html_index.json` fails.
+    /// Returns [`MistLogError::IoPath`] if ensuring cache directories, reading `html_dir`, or
+    /// deleting cached `.html` files fails, or [`MistLogError::Json`] if persisting
+    /// `html_index.json` fails.
     pub fn clear(&mut self) -> Result<()> {
-        if self.html_dir.exists() {
-            fs::remove_dir_all(&self.html_dir)
-                .map_err(|err| MistLogError::io_path(&self.html_dir, err))?;
-        }
         fs::create_dir_all(&self.html_dir)
             .map_err(|err| MistLogError::io_path(&self.html_dir, err))?;
+        fs::create_dir_all(&self.scripts_dir)
+            .map_err(|err| MistLogError::io_path(&self.scripts_dir, err))?;
+
+        for entry_res in fs::read_dir(&self.html_dir)
+            .map_err(|err| MistLogError::io_path(&self.html_dir, err))?
+        {
+            let entry = entry_res.map_err(|err| MistLogError::io_path(&self.html_dir, err))?;
+            let path = entry.path();
+            let is_html_file = entry
+                .file_type()
+                .map_err(|err| MistLogError::io_path(&path, err))?
+                .is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("html"));
+            if is_html_file {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(MistLogError::io_path(&path, err)),
+                }
+            }
+        }
+
         self.index = HtmlCacheIndex::default();
         self.save_index()
     }
@@ -401,7 +422,7 @@ mod tests {
         assert!(cache.get(&k3).unwrap().is_some());
         assert!(
             shared_js.is_file(),
-            "shared html_scripts must survive eviction"
+            "shared html/scripts must survive eviction"
         );
     }
 
@@ -409,6 +430,7 @@ mod tests {
     fn prunes_externally_deleted_file_and_clear_keeps_scripts() {
         let dir = tempdir().unwrap();
         let mut cache = HtmlCache::open(dir.path(), 10).unwrap();
+        assert_eq!(cache.scripts_dir(), cache.html_dir().join("scripts"));
         let shared_css = cache.scripts_dir().join("ei.css");
         fs::write(&shared_css, b"body{}").unwrap();
 
@@ -424,10 +446,11 @@ mod tests {
         let k2 = CacheKey::from_parts("keep", 2, 2);
         let src2 = dir.path().join("keep.html");
         fs::write(&src2, b"<html>2</html>").unwrap();
-        cache.put_file(&k2, &src2).unwrap();
+        let cached2 = cache.put_file(&k2, &src2).unwrap();
         cache.clear().unwrap();
         assert!(cache.is_empty());
-        assert!(shared_css.is_file(), "html_scripts must survive clear()");
+        assert!(!cached2.exists(), "cached .html must be deleted by clear()");
+        assert!(shared_css.is_file(), "html/scripts must survive clear()");
     }
 
     #[test]
