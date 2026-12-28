@@ -11,7 +11,7 @@ const QUICK_ACCESS_HOVER_PNG: &[u8] =
 
 /// Embedded core Guild Wars 2 boon icons matching [`mistlog_core::CoreBoons`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub enum BoonIcon {
     Might,
     Fury,
@@ -28,7 +28,7 @@ pub enum BoonIcon {
 }
 
 impl BoonIcon {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub const ALL: [Self; 12] = [
         Self::Might,
         Self::Fury,
@@ -44,7 +44,7 @@ impl BoonIcon {
         Self::Resistance,
     ];
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Might => "Might",
@@ -74,7 +74,7 @@ pub fn quick_access_hover_bytes() -> &'static [u8] {
 }
 
 #[allow(clippy::too_many_lines)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn profession_asset(spec: &Profession) -> Option<(&'static str, &'static [u8])> {
     Some(match spec {
         // Guardian
@@ -270,7 +270,7 @@ pub fn profession_asset(spec: &Profession) -> Option<(&'static str, &'static [u8
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn boon_asset(boon: BoonIcon) -> (&'static str, &'static [u8]) {
     match boon {
         BoonIcon::Might => (
@@ -333,7 +333,6 @@ pub fn preload_quick_access_textures() {
 
 /// Lazily resolves a profession or elite specialization icon as an `imgui::TextureId`.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub fn profession_texture(spec: &Profession) -> Option<nexus::imgui::TextureId> {
     let (id, bytes) = profession_asset(spec)?;
     nexus::texture::get_texture_or_create_from_memory(id, bytes).map(|tex| tex.id())
@@ -341,7 +340,6 @@ pub fn profession_texture(spec: &Profession) -> Option<nexus::imgui::TextureId> 
 
 /// Lazily resolves a core boon icon as an `imgui::TextureId`.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub fn boon_texture(boon: BoonIcon) -> Option<nexus::imgui::TextureId> {
     let (id, bytes) = boon_asset(boon);
     nexus::texture::get_texture_or_create_from_memory(id, bytes).map(|tex| tex.id())

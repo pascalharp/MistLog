@@ -828,7 +828,10 @@ version = "0.1.0"
 dependencies = [
  "mistlog-core",
  "nexus",
+ "tokio",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

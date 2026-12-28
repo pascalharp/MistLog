@@ -1,16 +1,118 @@
 mod textures;
 
 #[cfg(windows)]
+mod logging;
+#[cfg(windows)]
+mod state;
+#[cfg(windows)]
+mod ui;
+
+#[cfg(windows)]
 mod addon {
+    use std::ffi::c_char;
+
+    use mistlog_core::constants::{ADDON_DIR_NAME, KEYBIND_TOGGLE_ID, QUICK_ACCESS_ID};
+    use nexus::gui::{RenderType, register_render, render};
+    use nexus::imgui::MenuItem;
+    use nexus::keybind::register_keybind_with_string;
+    use nexus::paths::{get_addon_dir, get_game_dir};
+    use nexus::quick_access::{add_quick_access, add_quick_access_context_menu};
     use nexus::{AddonFlags, UpdateProvider};
 
+    use crate::logging;
+    use crate::state::{self, AddonRuntime};
+    use crate::textures::{
+        TEX_QUICK_ACCESS, TEX_QUICK_ACCESS_HOVER, preload_quick_access_textures,
+    };
+    use crate::ui;
+
+    const DEFAULT_TOGGLE_KEYBIND: &str = "ALT+SHIFT+L";
+    const QUICK_ACCESS_MENU_ID: &str = "QA_MISTLOG_MENU";
+
+    extern "C-unwind" fn on_toggle_keybind(_identifier: *const c_char, is_release: bool) {
+        if !is_release {
+            state::toggle_inspector();
+        }
+    }
+
     fn load() {
-        crate::textures::preload_quick_access_textures();
-        tracing::info!("MistLog addon stub loaded");
+        logging::init_nexus_tracing();
+        preload_quick_access_textures();
+
+        let addon_dir = match get_addon_dir(ADDON_DIR_NAME) {
+            Ok(dir) => dir,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to resolve Nexus addon directory");
+                return;
+            }
+        };
+        let game_dir = get_game_dir().ok();
+
+        let mut runtime = match AddonRuntime::start(addon_dir, game_dir) {
+            Ok(rt) => rt,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start MistLog Tokio runtime");
+                return;
+            }
+        };
+
+        state::register_escape_handlers();
+
+        runtime.push_revert(
+            register_keybind_with_string(
+                KEYBIND_TOGGLE_ID,
+                on_toggle_keybind,
+                DEFAULT_TOGGLE_KEYBIND,
+            )
+            .into_inner(),
+        );
+
+        runtime.push_revert(
+            add_quick_access(
+                QUICK_ACCESS_ID,
+                TEX_QUICK_ACCESS,
+                TEX_QUICK_ACCESS_HOVER,
+                KEYBIND_TOGGLE_ID,
+                "Toggle MistLog",
+            )
+            .into_inner(),
+        );
+
+        runtime.push_revert(
+            add_quick_access_context_menu(
+                QUICK_ACCESS_MENU_ID,
+                Some(QUICK_ACCESS_ID),
+                render!(|ui| {
+                    if MenuItem::new("Toggle Triage Inspector").build(ui) {
+                        state::toggle_inspector();
+                    }
+                    if MenuItem::new("Toggle Archive Manager").build(ui) {
+                        state::toggle_archive();
+                    }
+                }),
+            )
+            .into_inner(),
+        );
+
+        runtime.push_revert(
+            register_render(RenderType::Render, render!(|ui| ui::render_windows(ui))).into_inner(),
+        );
+
+        runtime.push_revert(
+            register_render(
+                RenderType::OptionsRender,
+                render!(|ui| ui::render_options(ui)),
+            )
+            .into_inner(),
+        );
+
+        state::install_runtime(runtime);
+        tracing::info!("MistLog loaded");
     }
 
     fn unload() {
-        tracing::info!("MistLog addon stub unloaded");
+        tracing::info!("Unloading MistLog");
+        state::shutdown_runtime();
     }
 
     nexus::export! {
