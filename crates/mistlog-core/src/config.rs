@@ -7,6 +7,50 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::DEFAULT_EI_MEMORY_LIMIT_MB;
 use crate::error::{MistLogError, Result};
+use crate::evtc_header::EncounterCategory;
+
+/// Per-category toggles controlling which newly arrived logs are auto-parsed by `GW2EICLI`.
+/// All categories remain indexed in `ArchiveIndex` regardless of these flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AutoParseCategories {
+    pub raids: bool,
+    pub strikes: bool,
+    pub fractals: bool,
+    pub convergences: bool,
+    pub golems: bool,
+    pub wvw: bool,
+    pub other: bool,
+}
+
+impl Default for AutoParseCategories {
+    fn default() -> Self {
+        Self {
+            raids: true,
+            strikes: true,
+            fractals: true,
+            convergences: true,
+            golems: true,
+            wvw: false,
+            other: true,
+        }
+    }
+}
+
+impl AutoParseCategories {
+    pub fn includes(&self, category: EncounterCategory) -> bool {
+        match category {
+            EncounterCategory::Raid => self.raids,
+            EncounterCategory::Strike => self.strikes,
+            EncounterCategory::Fractal => self.fractals,
+            EncounterCategory::Convergence => self.convergences,
+            EncounterCategory::Golem => self.golems,
+            EncounterCategory::WvW => self.wvw,
+            EncounterCategory::Other => self.other,
+        }
+    }
+}
 
 /// User configuration persisted as JSON.
 ///
@@ -24,6 +68,9 @@ pub struct AppConfig {
     pub custom_logs_dir: Option<PathBuf>,
     pub custom_ei_path: Option<PathBuf>,
     pub max_auto_parse_mb: u64,
+    pub auto_parse_new_logs: bool,
+    pub auto_generate_html: bool,
+    pub auto_parse_categories: AutoParseCategories,
     pub ei_memory_limit_mb: u64,
     pub cache_max_entries: usize,
     pub cache_max_mb: u64,
@@ -42,6 +89,9 @@ impl fmt::Debug for AppConfig {
             .field("custom_logs_dir", &self.custom_logs_dir)
             .field("custom_ei_path", &self.custom_ei_path)
             .field("max_auto_parse_mb", &self.max_auto_parse_mb)
+            .field("auto_parse_new_logs", &self.auto_parse_new_logs)
+            .field("auto_generate_html", &self.auto_generate_html)
+            .field("auto_parse_categories", &self.auto_parse_categories)
             .field("ei_memory_limit_mb", &self.ei_memory_limit_mb)
             .field("cache_max_entries", &self.cache_max_entries)
             .field("cache_max_mb", &self.cache_max_mb)
@@ -61,6 +111,9 @@ impl Default for AppConfig {
             custom_logs_dir: None,
             custom_ei_path: None,
             max_auto_parse_mb: 25,
+            auto_parse_new_logs: true,
+            auto_generate_html: false,
+            auto_parse_categories: AutoParseCategories::default(),
             ei_memory_limit_mb: DEFAULT_EI_MEMORY_LIMIT_MB,
             cache_max_entries: 200,
             cache_max_mb: 100,
@@ -75,6 +128,26 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns `true` if a newly discovered log of `category` and `size_bytes` should be
+    /// automatically parsed by `GW2EICLI` under the current settings.
+    ///
+    /// ```
+    /// use mistlog_core::{AppConfig, EncounterCategory};
+    ///
+    /// let cfg = AppConfig::default();
+    /// assert!(cfg.should_auto_parse(EncounterCategory::Raid, 2 * 1024 * 1024));
+    /// assert!(!cfg.should_auto_parse(EncounterCategory::WvW, 2 * 1024 * 1024));
+    /// ```
+    pub fn should_auto_parse(&self, category: EncounterCategory, size_bytes: u64) -> bool {
+        if !self.auto_parse_new_logs || !self.auto_parse_categories.includes(category) {
+            return false;
+        }
+        if self.max_auto_parse_mb == 0 {
+            return true;
+        }
+        size_bytes <= self.max_auto_parse_mb.saturating_mul(1024 * 1024)
+    }
+
     /// Loads configuration from `path`, returning [`Self::default()`] if the file does not exist.
     ///
     /// # Errors
@@ -126,6 +199,15 @@ mod tests {
         assert_eq!(cfg.custom_logs_dir, None);
         assert_eq!(cfg.custom_ei_path, None);
         assert_eq!(cfg.max_auto_parse_mb, 25);
+        assert!(cfg.auto_parse_new_logs);
+        assert!(!cfg.auto_generate_html);
+        assert!(cfg.auto_parse_categories.raids);
+        assert!(cfg.auto_parse_categories.strikes);
+        assert!(cfg.auto_parse_categories.fractals);
+        assert!(cfg.auto_parse_categories.convergences);
+        assert!(cfg.auto_parse_categories.golems);
+        assert!(!cfg.auto_parse_categories.wvw);
+        assert!(cfg.auto_parse_categories.other);
         assert_eq!(cfg.ei_memory_limit_mb, DEFAULT_EI_MEMORY_LIMIT_MB);
         assert_eq!(cfg.cache_max_entries, 200);
         assert_eq!(cfg.cache_max_mb, 100);
@@ -179,5 +261,34 @@ mod tests {
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-secret-token-123"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn should_auto_parse_respects_toggles_categories_and_size_limit() {
+        let mut cfg = AppConfig::default();
+        let one_mb = 1024 * 1024;
+        assert!(cfg.should_auto_parse(EncounterCategory::Strike, 25 * one_mb));
+        assert!(!cfg.should_auto_parse(EncounterCategory::Strike, 25 * one_mb + 1));
+        assert!(!cfg.should_auto_parse(EncounterCategory::WvW, one_mb));
+
+        cfg.auto_parse_categories.wvw = true;
+        assert!(cfg.should_auto_parse(EncounterCategory::WvW, one_mb));
+
+        cfg.max_auto_parse_mb = 0;
+        assert!(cfg.should_auto_parse(EncounterCategory::Raid, 500 * one_mb));
+
+        cfg.auto_parse_new_logs = false;
+        assert!(!cfg.should_auto_parse(EncounterCategory::Raid, one_mb));
+    }
+
+    #[test]
+    fn legacy_json_without_auto_parse_fields_defaults_safely() {
+        let legacy = r#"{ "cache_max_mb": 200 }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.cache_max_mb, 200);
+        assert!(cfg.auto_parse_new_logs);
+        assert!(!cfg.auto_generate_html);
+        assert!(!cfg.auto_parse_categories.wvw);
+        assert!(cfg.auto_parse_categories.raids);
     }
 }

@@ -14,7 +14,9 @@ pub(crate) mod log_index;
 pub(crate) mod model;
 pub(crate) mod normalize;
 pub(crate) mod parser;
+pub(crate) mod shell;
 pub(crate) mod triage;
+pub(crate) mod watcher;
 
 pub use arcdps_paths::{LogDirSource, ResolvedLogDir, resolve_logs_dir};
 pub use archive::{
@@ -22,7 +24,7 @@ pub use archive::{
     CleanupFailure, CleanupPlan, CleanupReport, CleanupTarget, OutcomeFilter, RescanStats,
 };
 pub use cache::{CacheIndexEntry, CacheKey, ReportCache};
-pub use config::AppConfig;
+pub use config::{AppConfig, AutoParseCategories};
 pub use ei_manager::{EiManager, EiReleaseInfo, EiRuntimeStatus};
 pub use ei_runner::EiRunner;
 pub use error::{MistLogError, Result};
@@ -38,9 +40,11 @@ pub use model::{
 };
 pub use normalize::{parse_and_normalize_file, parse_log_to_compact};
 pub use parser::{LogParser, RawJsonOutput};
+pub use shell::open_in_shell;
 pub use triage::{
     CorrelatedMechanic, DEFAULT_MECHANIC_WINDOW_MS, DEFAULT_WIPE_TRIAGE_INCIDENTS,
     PhaseMechanicRow, PhaseSubgroupBoons, PlayerMechanicCount, SubgroupBoonSummary, TriageIncident,
     TriageIncidentKind, is_player_status_mechanic, phase_mechanic_counts, phase_subgroup_boons,
     phase_wipe_triage,
 };
+pub use watcher::{LogWatcher, LogWatcherConfig, WatcherEvent};

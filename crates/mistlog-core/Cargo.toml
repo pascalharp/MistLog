@@ -11,13 +11,14 @@ publish = false
 workspace = true
 
 [dependencies]
+notify.workspace = true
 postcard.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
@@ -28,5 +29,5 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 wiremock.workspace = true

@@ -16,6 +16,7 @@ pub const USER_AGENT: &str = concat!(
     " (https://github.com/pascalharp/MistLog)"
 );
 pub const DEFAULT_EI_MEMORY_LIMIT_MB: u64 = 2048;
+pub const DOTNET_DOWNLOAD_URL: &str = "https://dotnet.microsoft.com/download/dotnet/10.0";
 
 pub const DPS_REPORT_URL: &str = "https://dps.report/uploadContent?json=1";
 pub const DPS_REPORT_FALLBACK_URL: &str = "https://b.dps.report/uploadContent?json=1";

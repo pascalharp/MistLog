@@ -9,7 +9,9 @@ use crate::cache::{CacheKey, ReportCache};
 use crate::error::{MistLogError, Result};
 use crate::evtc_header::{EncounterCategory, read_evtc_header, resolve_encounter_display};
 use crate::html_cache::HtmlCache;
-use crate::log_index::{LogFormat, LogTimestamp, detect_log_format, scan_logs_dir};
+use crate::log_index::{
+    LogFormat, LogTimestamp, build_log_entry, detect_log_format, scan_logs_dir,
+};
 use crate::model::{CompactReport, EncounterMode};
 
 pub const ARCHIVE_SCHEMA_VERSION: u32 = 1;
@@ -419,6 +421,84 @@ impl ArchiveIndex {
         self.entries = next_entries;
 
         Ok(stats)
+    }
+
+    /// Indexes or refreshes a single combat log file under `logs_dir` without walking the full
+    /// directory tree.
+    ///
+    /// Preserves `pinned` and `outcome` if the `(path, size, mtime)` key is unchanged, and
+    /// preserves `pinned` if the same file path is updated in place. Returns `Ok(None)` if `path`
+    /// is not a supported log file or vanished before metadata could be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] on unexpected filesystem metadata errors.
+    pub fn index_single_file(
+        &mut self,
+        logs_dir: &Path,
+        path: &Path,
+    ) -> Result<Option<ArchiveEntry>> {
+        let Some(log) = build_log_entry(logs_dir, path)? else {
+            return Ok(None);
+        };
+
+        let key = CacheKey::from_log_entry(&log);
+        if let Some(existing) = self.entries.iter_mut().find(|entry| entry.key == key) {
+            existing.path = log.path;
+            existing.boss_folder = log.boss_folder;
+            existing.timestamp = log.timestamp;
+            existing.modified_unix_secs = log.modified_unix_secs;
+            existing.size_bytes = log.size_bytes;
+            existing.format = log.format;
+            return Ok(Some(existing.clone()));
+        }
+
+        let mut preserved_pin = false;
+        self.entries.retain(|entry| {
+            if entry.path == log.path {
+                preserved_pin |= entry.pinned;
+                false
+            } else {
+                true
+            }
+        });
+
+        let header = match read_evtc_header(&log.path, log.format) {
+            Ok(hdr) => hdr,
+            Err(err) => {
+                tracing::warn!(
+                    path = %log.path.display(),
+                    error = %err,
+                    "failed to read EVTC header during single-file index"
+                );
+                None
+            }
+        };
+
+        let species_id = header.as_ref().map(|h| h.species_id);
+        let (boss_name, category) =
+            resolve_encounter_display(None, species_id, log.boss_folder.as_deref());
+
+        let new_entry = ArchiveEntry {
+            key,
+            path: log.path,
+            boss_folder: log.boss_folder,
+            timestamp: log.timestamp,
+            modified_unix_secs: log.modified_unix_secs,
+            size_bytes: log.size_bytes,
+            format: log.format,
+            evtc_date: header.as_ref().map(|h| h.evtc_date.clone()),
+            revision: header.as_ref().map(|h| h.revision),
+            species_id,
+            boss_name,
+            category,
+            pinned: preserved_pin,
+            outcome: None,
+        };
+
+        self.entries.push(new_entry.clone());
+        sort_entries_newest_first(&mut self.entries);
+        Ok(Some(new_entry))
     }
 
     /// Merges lightweight encounter outcomes from `cache` into matching archive entries without
@@ -1147,5 +1227,50 @@ mod tests {
 
         let reloaded = ArchiveIndex::open(index_path).unwrap();
         assert_eq!(reloaded.entries(), [] as [ArchiveEntry; 0]);
+    }
+
+    #[test]
+    fn index_single_file_adds_new_ignores_tmp_and_preserves_pin() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let boss_dir = logs_dir.join("VG");
+        fs::create_dir_all(&boss_dir).unwrap();
+
+        let mut index = ArchiveIndex::empty(dir.path().join("archive_index.bin"));
+
+        let tmp_file = boss_dir.join("20261201-200000.zevtc.tmp");
+        fs::write(&tmp_file, b"partial").unwrap();
+        assert!(
+            index
+                .index_single_file(&logs_dir, &tmp_file)
+                .unwrap()
+                .is_none()
+        );
+
+        let older = boss_dir.join("20261201-200000.zevtc");
+        write_zevtc(&older, 15438, 128);
+        let added = index
+            .index_single_file(&logs_dir, &older)
+            .unwrap()
+            .expect("should index new log");
+        assert_eq!(added.boss_name, "Vale Guardian");
+        assert_eq!(added.category, EncounterCategory::Raid);
+        assert!(index.set_pinned(&added.key, true));
+
+        // Same key re-index preserves pin.
+        let same = index
+            .index_single_file(&logs_dir, &older)
+            .unwrap()
+            .expect("should return existing entry");
+        assert!(same.pinned);
+
+        // Newer file sorts first.
+        let newer = boss_dir.join("20261202-210000.zevtc");
+        write_zevtc(&newer, 43488, 256);
+        index.index_single_file(&logs_dir, &newer).unwrap();
+        assert_eq!(index.entries().len(), 2);
+        assert_eq!(index.entries()[0].path, newer);
+        assert_eq!(index.entries()[1].path, older);
+        assert!(index.entries()[1].pinned);
     }
 }

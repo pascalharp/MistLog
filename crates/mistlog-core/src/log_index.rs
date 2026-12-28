@@ -207,6 +207,42 @@ pub fn scan_logs_dir(root: &Path) -> Result<Vec<LogEntry>> {
     Ok(entries)
 }
 
+pub(crate) fn build_log_entry(root: &Path, path: &Path) -> Result<Option<LogEntry>> {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let Some(format) = detect_log_format(file_name) else {
+        return Ok(None);
+    };
+
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(MistLogError::io_path(path, err)),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+
+    let modified_unix_secs = metadata
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_secs());
+
+    let boss_folder = extract_boss_folder(root, path);
+    let timestamp = LogTimestamp::parse_from_filename(file_name);
+
+    Ok(Some(LogEntry {
+        path: path.to_path_buf(),
+        boss_folder,
+        timestamp,
+        modified_unix_secs,
+        size_bytes: metadata.len(),
+        format,
+    }))
+}
+
 fn extract_boss_folder(root: &Path, file_path: &Path) -> Option<String> {
     let parent = file_path.parent()?;
     if parent == root {
