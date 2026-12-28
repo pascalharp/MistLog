@@ -229,6 +229,8 @@ pub struct JsonPlayer {
     #[serde(deserialize_with = "de_null_default")]
     pub defenses: Vec<JsonDefensesAll>,
     #[serde(deserialize_with = "de_null_default")]
+    pub support: Vec<JsonPlayerSupport>,
+    #[serde(deserialize_with = "de_null_default")]
     pub buff_uptimes: Vec<JsonBuffsUptime>,
     #[serde(deserialize_with = "de_null_default")]
     pub buff_uptimes_active: Vec<JsonBuffsUptime>,
@@ -262,6 +264,14 @@ pub struct JsonDefensesAll {
     pub dead_count: i64,
     pub dead_duration: i64,
     pub dc_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JsonPlayerSupport {
+    pub resurrects: i64,
+    #[serde(deserialize_with = "de_lossy_f64")]
+    pub resurrect_time: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

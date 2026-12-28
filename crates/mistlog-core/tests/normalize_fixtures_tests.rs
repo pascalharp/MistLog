@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use mistlog_core::{EncounterMode, Profession, parse_and_normalize_file};
+use mistlog_core::{
+    DEFAULT_MECHANIC_WINDOW_MS, DEFAULT_WIPE_TRIAGE_INCIDENTS, EncounterMode, Profession,
+    TriageIncidentKind, parse_and_normalize_file, phase_mechanic_counts, phase_wipe_triage,
+};
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -117,4 +120,43 @@ fn normalizes_cm_wipe_fixture_with_deaths_and_nan_sanitization() {
     assert_eq!(gamma_death.to_down[1].skill_name, "Burning");
     assert!(gamma_death.to_down[1].indirect);
     assert_eq!(gamma_death.to_kill[0].skill_name, "Soul Split");
+
+    // Resurrect support stats extracted from JsonPlayer.support.
+    assert_eq!(report.phases[0].players[0].resurrects, 1);
+    assert_eq!(report.phases[0].players[0].resurrect_time_ms, 4_250);
+    assert_eq!(report.phases[0].players[1].resurrects, 0);
+    assert_eq!(report.phases[0].players[1].resurrect_time_ms, 0);
+
+    // Down events extracted chronologically from "Downed" mechanic.
+    assert_eq!(report.downs.len(), 2);
+    assert_eq!(report.downs[0].player_index, 1);
+    assert_eq!(report.downs[0].time_ms, 61_000);
+    assert_eq!(report.downs[1].player_index, 0);
+    assert_eq!(report.downs[1].time_ms, 75_500);
+
+    // Wipe triage merges Down -> Death into one incident anchored at down time with +/-5s mechanics.
+    let triage = phase_wipe_triage(
+        &report,
+        0,
+        DEFAULT_WIPE_TRIAGE_INCIDENTS,
+        DEFAULT_MECHANIC_WINDOW_MS,
+    );
+    assert_eq!(triage.len(), 2);
+    assert_eq!(triage[0].kind, TriageIncidentKind::DownToDeath);
+    assert_eq!(report.players[triage[0].player_index].name, "Delta");
+    assert_eq!(triage[0].anchor_time_ms, 61_000);
+    assert_eq!(triage[0].death_time_ms, Some(62_000));
+    assert_eq!(triage[0].nearby_mechanics[0].name, "Soul Split");
+    assert_eq!(triage[0].nearby_mechanics[0].delta_ms, -1_000);
+
+    assert_eq!(triage[1].kind, TriageIncidentKind::DownToDeath);
+    assert_eq!(report.players[triage[1].player_index].name, "Gamma");
+    assert_eq!(triage[1].anchor_time_ms, 75_500);
+    assert_eq!(triage[1].nearby_mechanics[0].name, "Greater Death Mark");
+    assert_eq!(triage[1].nearby_mechanics[0].delta_ms, -2_500);
+
+    // Phase mechanic matrix excludes status mechanics like "Downed".
+    let mech_rows = phase_mechanic_counts(&report, 0);
+    assert_eq!(mech_rows.len(), 2);
+    assert!(mech_rows.iter().all(|row| row.name != "Downed"));
 }

@@ -27,6 +27,7 @@ pub enum EiConfMode {
     LocalHtml {
         out_dir: PathBuf,
         parse_combat_replay: bool,
+        external_scripts_dir: Option<PathBuf>,
         memory_limit_mb: u64,
     },
 }
@@ -62,8 +63,18 @@ MemoryLimit={memory_limit_mb}\n",
         EiConfMode::LocalHtml {
             out_dir,
             parse_combat_replay,
+            external_scripts_dir,
             memory_limit_mb,
         } => {
+            let scripts_section = external_scripts_dir.as_ref().map_or_else(
+                || "HtmlExternalScripts=false\n".to_owned(),
+                |dir| {
+                    format!(
+                        "HtmlExternalScripts=true\nHtmlExternalScriptsPath={}\n",
+                        dir.display()
+                    )
+                },
+            );
             format!(
                 "SaveOutHTML=true\n\
 SaveOutJSON=false\n\
@@ -72,6 +83,7 @@ ParseCombatReplay={parse_combat_replay}\n\
 DetailledWvW=false\n\
 SaveAtOut=false\n\
 OutLocation={}\n\
+{scripts_section}\
 UploadToDPSReports=false\n\
 UploadToWingman=false\n\
 MemoryLimit={memory_limit_mb}\n",
@@ -138,14 +150,20 @@ impl EiRunner {
         log_path: &Path,
         out_dir: &Path,
         parse_combat_replay: bool,
+        external_scripts_dir: Option<&Path>,
         cancel: CancellationToken,
     ) -> Result<PathBuf> {
         fs::create_dir_all(out_dir).map_err(|err| MistLogError::io_path(out_dir, err))?;
+        if let Some(scripts_dir) = external_scripts_dir {
+            fs::create_dir_all(scripts_dir)
+                .map_err(|err| MistLogError::io_path(scripts_dir, err))?;
+        }
         let conf_dir = self.create_temp_dir()?;
         let conf_path = conf_dir.join("local_html.conf");
         let conf_text = render_conf(&EiConfMode::LocalHtml {
             out_dir: out_dir.to_path_buf(),
             parse_combat_replay,
+            external_scripts_dir: external_scripts_dir.map(Path::to_path_buf),
             memory_limit_mb: self.memory_limit_mb,
         });
         fs::write(&conf_path, conf_text).map_err(|err| MistLogError::io_path(&conf_path, err))?;
@@ -332,18 +350,31 @@ mod tests {
     }
 
     #[test]
-    fn renders_local_html_conf_respecting_combat_replay_toggle() {
-        let conf = render_conf(&EiConfMode::LocalHtml {
+    fn renders_local_html_conf_respecting_combat_replay_and_external_scripts() {
+        let conf_ext = render_conf(&EiConfMode::LocalHtml {
             out_dir: PathBuf::from("/tmp/ei_html"),
             parse_combat_replay: true,
+            external_scripts_dir: Some(PathBuf::from("/tmp/ei_scripts")),
             memory_limit_mb: 1024,
         });
 
-        assert!(conf.contains("SaveOutHTML=true\n"));
-        assert!(conf.contains("SaveOutJSON=false\n"));
-        assert!(conf.contains("ParseCombatReplay=true\n"));
-        assert!(conf.contains("OutLocation=/tmp/ei_html\n"));
-        assert!(conf.contains("MemoryLimit=1024\n"));
+        assert!(conf_ext.contains("SaveOutHTML=true\n"));
+        assert!(conf_ext.contains("SaveOutJSON=false\n"));
+        assert!(conf_ext.contains("ParseCombatReplay=true\n"));
+        assert!(conf_ext.contains("OutLocation=/tmp/ei_html\n"));
+        assert!(conf_ext.contains("HtmlExternalScripts=true\n"));
+        assert!(conf_ext.contains("HtmlExternalScriptsPath=/tmp/ei_scripts\n"));
+        assert!(conf_ext.contains("MemoryLimit=1024\n"));
+
+        let conf_embedded = render_conf(&EiConfMode::LocalHtml {
+            out_dir: PathBuf::from("/tmp/ei_html"),
+            parse_combat_replay: false,
+            external_scripts_dir: None,
+            memory_limit_mb: 1024,
+        });
+        assert!(conf_embedded.contains("ParseCombatReplay=false\n"));
+        assert!(conf_embedded.contains("HtmlExternalScripts=false\n"));
+        assert!(!conf_embedded.contains("HtmlExternalScriptsPath="));
     }
 
     #[test]

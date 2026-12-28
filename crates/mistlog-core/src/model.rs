@@ -7,7 +7,7 @@ use crate::constants::{
     COLOR_RANGER, COLOR_REVENANT, COLOR_THIEF, COLOR_UNKNOWN, COLOR_WARRIOR,
 };
 
-pub const CACHE_SCHEMA_VERSION: u32 = 2;
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
 
 /// Typed Guild Wars 2 core profession or elite specialization (including *Visions of Eternity*).
 ///
@@ -346,6 +346,8 @@ pub struct PlayerPhaseStats {
     pub all_breakbar: f32,
     pub downs: u32,
     pub deaths: u32,
+    pub resurrects: u32,
+    pub resurrect_time_ms: u64,
     pub damage_taken: u64,
     pub active_time_ms: u64,
     pub boons_total: CoreBoons,
@@ -397,6 +399,14 @@ pub struct DeathEvent {
     pub to_kill: Vec<DeathHit>,
 }
 
+/// Chronological player status timestamp (downed or rallied). Resolve player metadata via
+/// `report.players[player_index]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownEvent {
+    pub player_index: usize,
+    pub time_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimelineData {
     pub duration_ms: u64,
@@ -413,5 +423,7 @@ pub struct CompactReport {
     pub phases: Vec<PhaseSummary>,
     pub mechanics: Vec<MechanicSummary>,
     pub deaths: Vec<DeathEvent>,
+    pub downs: Vec<DownEvent>,
+    pub got_ups: Vec<DownEvent>,
     pub timeline: TimelineData,
 }

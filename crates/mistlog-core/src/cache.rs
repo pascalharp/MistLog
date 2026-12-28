@@ -470,6 +470,8 @@ mod tests {
             phases: Vec::new(),
             mechanics: Vec::new(),
             deaths: Vec::new(),
+            downs: Vec::new(),
+            got_ups: Vec::new(),
             timeline: TimelineData {
                 duration_ms: 120_000,
                 squad_target_dmg_1s: vec![42; pad_len],

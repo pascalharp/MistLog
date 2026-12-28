@@ -16,7 +16,7 @@ use crate::ei_schema::{
 };
 use crate::error::{MistLogError, Result};
 use crate::model::{
-    CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, EncounterMeta,
+    CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, DownEvent, EncounterMeta,
     EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
     Profession, TimelineData,
 };
@@ -83,6 +83,8 @@ pub(crate) fn normalize_json_log(log: &JsonLog) -> CompactReport {
     let phases = build_phases(log, &included_players, &resolved_targets_per_phase);
     let mechanics = build_mechanics(log);
     let deaths = build_deaths(&included_players, &log.skill_map, &log.buff_map);
+    let downs = extract_status_events(&mechanics, &players, "Downed");
+    let got_ups = extract_status_events(&mechanics, &players, "Got up");
     let timeline = build_timeline(
         log,
         &included_players,
@@ -97,6 +99,8 @@ pub(crate) fn normalize_json_log(log: &JsonLog) -> CompactReport {
         phases,
         mechanics,
         deaths,
+        downs,
+        got_ups,
         timeline,
     }
 }
@@ -290,6 +294,7 @@ fn build_player_phase_stats(
 
     let all = raw.dps_all.get(phase_idx);
     let def = raw.defenses.get(phase_idx);
+    let sup = raw.support.get(phase_idx);
     let active_time_ms = raw.active_times.get(phase_idx).copied().unwrap_or(0);
 
     PlayerPhaseStats {
@@ -304,6 +309,8 @@ fn build_player_phase_stats(
         all_breakbar: all.map_or(0.0, |s| f64_to_f32_finite(s.breakbar_damage)),
         downs: def.map_or(0, |d| i64_to_u32(d.down_count)),
         deaths: def.map_or(0, |d| i64_to_u32(d.dead_count)),
+        resurrects: sup.map_or(0, |s| i64_to_u32(s.resurrects)),
+        resurrect_time_ms: sup.map_or(0, |s| secs_to_u64_ms(s.resurrect_time)),
         damage_taken: def.map_or(0, |d| i64_to_u64(d.damage_taken)),
         active_time_ms: i64_to_u64(active_time_ms),
         boons_total: extract_core_boons(&raw.buff_uptimes, phase_idx),
@@ -404,6 +411,40 @@ fn build_deaths(
             .then_with(|| a.player_index.cmp(&b.player_index))
     });
 
+    events
+}
+
+fn extract_status_events(
+    mechanics: &[MechanicSummary],
+    players: &[PlayerInfo],
+    mechanic_name: &str,
+) -> Vec<DownEvent> {
+    let by_name: HashMap<&str, usize> = players
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.name.as_str(), idx))
+        .collect();
+
+    let mut events = Vec::new();
+    for mech in mechanics {
+        if !mech.name.trim().eq_ignore_ascii_case(mechanic_name) {
+            continue;
+        }
+        for hit in &mech.hits {
+            if let Some(&player_index) = by_name.get(hit.actor.as_str()) {
+                events.push(DownEvent {
+                    player_index,
+                    time_ms: hit.time_ms,
+                });
+            }
+        }
+    }
+
+    events.sort_by(|a, b| {
+        a.time_ms
+            .cmp(&b.time_ms)
+            .then_with(|| a.player_index.cmp(&b.player_index))
+    });
     events
 }
 
@@ -582,6 +623,21 @@ fn f64_to_u32_clamped(val: f64) -> u32 {
     }
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn secs_to_u64_ms(secs: f64) -> u64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    let ms = (secs * 1000.0).round();
+    if !ms.is_finite() || ms <= 0.0 {
+        0
+    } else if ms >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        ms as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -711,5 +767,36 @@ mod tests {
         assert_eq!(report.phases[0].players[0].all_dps, u32::MAX);
         assert_eq!(report.phases[0].players[0].all_damage, 0);
         assert_eq!(report.timeline.squad_target_dmg_1s, vec![1200, 1800]);
+    }
+
+    #[test]
+    fn handles_null_mechanics_and_negative_or_nan_resurrect_time() {
+        let raw: JsonLog = serde_json::from_str(
+            r#"{
+                "name": "Null Mechs",
+                "durationMS": 10000,
+                "phases": [{ "name": "Full", "start": 0, "end": 10000 }],
+                "mechanics": null,
+                "players": [{
+                    "name": "Alpha",
+                    "profession": "Guardian",
+                    "support": [{ "resurrects": 2, "resurrectTime": "NaN" }]
+                }, {
+                    "name": "Beta",
+                    "profession": "Ranger",
+                    "support": [{ "resurrects": -1, "resurrectTime": 3.456 }]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let report = normalize_json_log(&raw);
+        assert_eq!(report.mechanics, [] as [MechanicSummary; 0]);
+        assert_eq!(report.downs, [] as [DownEvent; 0]);
+        assert_eq!(report.got_ups, [] as [DownEvent; 0]);
+        assert_eq!(report.phases[0].players[0].resurrects, 2);
+        assert_eq!(report.phases[0].players[0].resurrect_time_ms, 0);
+        assert_eq!(report.phases[0].players[1].resurrects, 0);
+        assert_eq!(report.phases[0].players[1].resurrect_time_ms, 3_456);
     }
 }

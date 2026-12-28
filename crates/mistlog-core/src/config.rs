@@ -19,6 +19,7 @@ use crate::error::{MistLogError, Result};
 /// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppConfig {
     pub custom_logs_dir: Option<PathBuf>,
     pub custom_ei_path: Option<PathBuf>,
@@ -27,6 +28,8 @@ pub struct AppConfig {
     pub cache_max_entries: usize,
     pub cache_max_mb: u64,
     pub parse_combat_replay_html: bool,
+    pub html_cache_max_mb: u64,
+    pub html_external_scripts: bool,
     pub dps_report_user_token: Option<String>,
     pub show_account_names: bool,
     pub show_extended_boons: bool,
@@ -43,6 +46,8 @@ impl fmt::Debug for AppConfig {
             .field("cache_max_entries", &self.cache_max_entries)
             .field("cache_max_mb", &self.cache_max_mb)
             .field("parse_combat_replay_html", &self.parse_combat_replay_html)
+            .field("html_cache_max_mb", &self.html_cache_max_mb)
+            .field("html_external_scripts", &self.html_external_scripts)
             .field("dps_report_user_token", &token)
             .field("show_account_names", &self.show_account_names)
             .field("show_extended_boons", &self.show_extended_boons)
@@ -60,6 +65,8 @@ impl Default for AppConfig {
             cache_max_entries: 200,
             cache_max_mb: 100,
             parse_combat_replay_html: true,
+            html_cache_max_mb: 500,
+            html_external_scripts: true,
             dps_report_user_token: None,
             show_account_names: false,
             show_extended_boons: false,
@@ -123,6 +130,8 @@ mod tests {
         assert_eq!(cfg.cache_max_entries, 200);
         assert_eq!(cfg.cache_max_mb, 100);
         assert!(cfg.parse_combat_replay_html);
+        assert_eq!(cfg.html_cache_max_mb, 500);
+        assert!(cfg.html_external_scripts);
         assert_eq!(cfg.dps_report_user_token, None);
         assert!(!cfg.show_account_names);
         assert!(!cfg.show_extended_boons);

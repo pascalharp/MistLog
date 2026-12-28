@@ -59,6 +59,7 @@
         [{ "dps": 21000, "damage": 1995000, "powerDps": 17500, "condiDps": 3500, "breakbarDamage": 100.0 }]
       ],
       "defenses": [{ "damageTaken": 48000, "downCount": 1, "deadCount": 1 }],
+      "support": [{ "resurrects": 1, "resurrectTime": 4.25 }],
       "deathRecap": [
         {
           "deathTime": 80000,
@@ -88,6 +89,7 @@
         [{ "dps": 14500, "damage": 1377500, "powerDps": 14500, "condiDps": 0, "breakbarDamage": 200.0 }]
       ],
       "defenses": [{ "damageTaken": 60000, "downCount": 1, "deadCount": 1 }],
+      "support": [{ "resurrects": 0, "resurrectTime": 0.0 }],
       "deathRecap": [
         {
           "deathTime": 62000,
@@ -100,7 +102,35 @@
       "targetDamage1S": [[[0, 14500, 29000]]]
     }
   ],
-  "mechanics": null,
+  "mechanics": [
+    {
+      "name": "Downed",
+      "fullName": "Downed",
+      "severity": "0",
+      "mechanicsData": [
+        { "time": 61000, "actor": "Delta" },
+        { "time": 75500, "actor": "Gamma" }
+      ]
+    },
+    {
+      "name": "Greater Death Mark",
+      "fullName": "Greater Death Mark",
+      "description": "Stand outside the marked circle",
+      "severity": "2",
+      "mechanicsData": [
+        { "time": 73000, "actor": "Gamma" }
+      ]
+    },
+    {
+      "name": "Soul Split",
+      "fullName": "Soul Split",
+      "description": "Return to body",
+      "severity": "3",
+      "mechanicsData": [
+        { "time": 60000, "actor": "Delta" }
+      ]
+    }
+  ],
   "skillMap": {
     "s47000": { "name": "Greater Death Mark", "autoAttack": false },
     "s47001": { "name": "Soul Split", "autoAttack": false }

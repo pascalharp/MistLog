@@ -8,9 +8,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use mistlog_core::constants::ADDON_NAME;
 use mistlog_core::{
-    AppConfig, ArchiveFilter, ArchiveIndex, CacheKey, EiManager, EiRunner, EiRuntimeStatus,
-    EncounterCategory, LogEntry, LogFormat, LogParser, ReportCache, parse_and_normalize_file,
-    resolve_logs_dir, scan_logs_dir,
+    AppConfig, ArchiveFilter, ArchiveIndex, CacheKey, DEFAULT_MECHANIC_WINDOW_MS,
+    DEFAULT_WIPE_TRIAGE_INCIDENTS, EiManager, EiRunner, EiRuntimeStatus, EncounterCategory,
+    LogEntry, LogFormat, LogParser, ReportCache, TriageIncidentKind, parse_and_normalize_file,
+    phase_mechanic_counts, phase_subgroup_boons, phase_wipe_triage, resolve_logs_dir,
+    scan_logs_dir,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -78,15 +80,26 @@ async fn main() -> Result<()> {
             let rest: Vec<String> = args.collect();
             run_archive_dry_run(&rest)?;
         }
+        Some("triage") => {
+            let json_path = PathBuf::from(
+                args.next()
+                    .ok_or_else(|| anyhow::anyhow!("usage: triage <ei_json_path> [phase_idx]"))?,
+            );
+            let phase_idx = match args.next() {
+                Some(raw) => raw.parse()?,
+                None => 0,
+            };
+            run_triage(&json_path, phase_idx)?;
+        }
         Some(other) => {
             anyhow::bail!(
-                "unknown command '{other}'. Supported commands: scan, ei-status, raw-parse, normalize, inspect, cache-list, archive-scan, archive-dry-run"
+                "unknown command '{other}'. Supported commands: scan, ei-status, raw-parse, normalize, inspect, cache-list, archive-scan, archive-dry-run, triage"
             );
         }
         None => {
             println!("{ADDON_NAME} CLI v{}", env!("CARGO_PKG_VERSION"));
             println!(
-                "Commands: scan [logs_dir] | ei-status [ei_dir] | raw-parse <ei_dir> <log_path> | normalize <ei_json> [cache_dir] | inspect <cache_dir> <key> | cache-list <cache_dir> | archive-scan <logs_dir> [index_path] | archive-dry-run <logs_dir> [flags]"
+                "Commands: scan [logs_dir] | ei-status [ei_dir] | raw-parse <ei_dir> <log_path> | normalize <ei_json> [cache_dir] | inspect <cache_dir> <key> | cache-list <cache_dir> | archive-scan <logs_dir> [index_path] | archive-dry-run <logs_dir> [flags] | triage <ei_json> [phase_idx]"
             );
         }
     }
@@ -211,6 +224,96 @@ fn parse_category(raw: &str) -> Result<EncounterCategory> {
             "unknown category '{raw}'. Expected: raid, strike, fractal, convergence, golem, wvw, other"
         ),
     }
+}
+
+fn run_triage(json_path: &Path, phase_idx: usize) -> Result<()> {
+    let report = parse_and_normalize_file(json_path)?;
+    let phase = report
+        .phases
+        .get(phase_idx)
+        .ok_or_else(|| anyhow::anyhow!("phase index {phase_idx} out of range"))?;
+
+    let outcome = if report.encounter.success {
+        "KILL".to_owned()
+    } else {
+        report.encounter.wipe_hp_percent.map_or_else(
+            || "WIPE".to_owned(),
+            |hp| format!("WIPE ({hp:.1}% HP left)"),
+        )
+    };
+    println!(
+        "{} | {:?} | {} | Phase [{phase_idx}] '{}' ({}..{} ms)",
+        report.encounter.name,
+        report.encounter.mode,
+        outcome,
+        phase.name,
+        phase.start_ms,
+        phase.end_ms
+    );
+
+    println!("Tab 1 - Phase DPS & CC:");
+    for st in &phase.players {
+        let p = &report.players[st.player_index];
+        println!(
+            "  Sub {} | {} ({}) | Tgt={} All={} | CC={:.1} | D/X={}/{} | Res={} ({:.2}s)",
+            p.group,
+            p.name,
+            p.profession,
+            st.target_dps,
+            st.all_dps,
+            st.target_breakbar,
+            st.downs,
+            st.deaths,
+            st.resurrects,
+            st.resurrect_time_ms as f64 / 1000.0
+        );
+    }
+
+    let boons = phase_subgroup_boons(&report, phase_idx, false);
+    println!("Tab 2 - Subgroup Boons (total):");
+    for sg in &boons.subgroups {
+        let b = sg.average;
+        println!(
+            "  Sub {} | Q={:.1}% A={:.1}% M={:.1} F={:.1}% P={:.1}% St={:.1} Ae={:.1}%",
+            sg.group, b.quickness, b.alacrity, b.might, b.fury, b.protection, b.stability, b.aegis
+        );
+    }
+    let sq = boons.squad_average;
+    println!(
+        "  Squad | Q={:.1}% A={:.1}% M={:.1} F={:.1}% P={:.1}% St={:.1} Ae={:.1}%",
+        sq.quickness, sq.alacrity, sq.might, sq.fury, sq.protection, sq.stability, sq.aegis
+    );
+
+    let incidents = phase_wipe_triage(
+        &report,
+        phase_idx,
+        DEFAULT_WIPE_TRIAGE_INCIDENTS,
+        DEFAULT_MECHANIC_WINDOW_MS,
+    );
+    println!("Tab 3 - Wipe Triage (first {}):", incidents.len());
+    for inc in &incidents {
+        let player = &report.players[inc.player_index];
+        let kind = match inc.kind {
+            TriageIncidentKind::Downed => "Downed",
+            TriageIncidentKind::DownToDeath => "Down->Dead",
+            TriageIncidentKind::InstantDeath => "InstantDeath",
+        };
+        println!(
+            "  t={}ms | {} | {kind} (down={:?}, death={:?})",
+            inc.anchor_time_ms, player.name, inc.down_time_ms, inc.death_time_ms
+        );
+        for m in &inc.nearby_mechanics {
+            println!("    mech: {} ({:+}ms)", m.name, m.delta_ms);
+        }
+    }
+
+    let mech_rows = phase_mechanic_counts(&report, phase_idx);
+    println!("Phase Mechanics ({} active):", mech_rows.len());
+    for row in &mech_rows {
+        println!("  {} (total={})", row.name, row.total_hits);
+    }
+
+    Ok(())
 }
 fn run_scan(custom_dir: Option<PathBuf>) -> Result<()> {
     let config = AppConfig {

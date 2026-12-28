@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache::{CacheKey, ReportCache};
 use crate::error::{MistLogError, Result};
 use crate::evtc_header::{EncounterCategory, read_evtc_header, resolve_encounter_display};
+use crate::html_cache::HtmlCache;
 use crate::log_index::{LogFormat, LogTimestamp, detect_log_format, scan_logs_dir};
 use crate::model::{CompactReport, EncounterMode};
 
@@ -183,6 +184,7 @@ pub struct CleanupReport {
     pub deleted_count: usize,
     pub freed_bytes: u64,
     pub cache_entries_removed: usize,
+    pub html_entries_removed: usize,
     pub failed: Vec<CleanupFailure>,
 }
 
@@ -517,16 +519,18 @@ impl ArchiveIndex {
     }
 
     /// Permanently deletes all validated targets in `plan`, leaving empty boss subfolders
-    /// untouched, and immediately purges deleted entries from both this index and `report_cache`.
+    /// untouched, and immediately purges deleted entries from this index, `report_cache`, and
+    /// `html_cache`.
     ///
     /// # Errors
     ///
     /// Returns [`MistLogError::IoPath`] if `plan.logs_root` cannot be canonicalized or if
-    /// persisting the updated index or removing from `report_cache` fails.
+    /// persisting the updated index or removing from either cache fails.
     pub fn execute_cleanup(
         &mut self,
         plan: &CleanupPlan,
         report_cache: Option<&mut ReportCache>,
+        html_cache: Option<&mut HtmlCache>,
     ) -> Result<CleanupReport> {
         let canonical_root = fs::canonicalize(&plan.logs_root)
             .map_err(|err| MistLogError::io_path(&plan.logs_root, err))?;
@@ -577,6 +581,13 @@ impl ArchiveIndex {
                     if cache.remove(key)? {
                         report.cache_entries_removed =
                             report.cache_entries_removed.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(cache) = html_cache {
+                for key in &deleted_keys {
+                    if cache.remove(key)? {
+                        report.html_entries_removed = report.html_entries_removed.saturating_add(1);
                     }
                 }
             }
@@ -704,6 +715,8 @@ mod tests {
             phases: Vec::new(),
             mechanics: Vec::new(),
             deaths: Vec::new(),
+            downs: Vec::new(),
+            got_ups: Vec::new(),
             timeline: TimelineData::default(),
         }
     }
@@ -840,6 +853,7 @@ mod tests {
 
         let scanned = scan_logs_dir(&logs_dir).unwrap();
         let mut cache = ReportCache::open(cache_dir, 10, 10).unwrap();
+        let mut html_cache = HtmlCache::open(&dir.path().join("html_cache"), 50).unwrap();
 
         for log in &scanned {
             let key = CacheKey::from_log_entry(log);
@@ -852,6 +866,9 @@ mod tests {
                 let r = sample_report("Temple of Febe", false, Some(80.0));
                 cache.put(&key, log, &r).unwrap();
                 index.record_outcome(&key, &r);
+                let html_src = dir.path().join("wipe.html");
+                fs::write(&html_src, b"<html>wipe</html>").unwrap();
+                html_cache.put_file(&key, &html_src).unwrap();
             } else {
                 let r = sample_report("Temple of Febe", true, None);
                 cache.put(&key, log, &r).unwrap();
@@ -872,9 +889,12 @@ mod tests {
         assert_eq!(plan.skipped_pinned_count, 1);
         assert_eq!(plan.skipped_outside_root_count, 0);
 
-        let report = index.execute_cleanup(&plan, Some(&mut cache)).unwrap();
+        let report = index
+            .execute_cleanup(&plan, Some(&mut cache), Some(&mut html_cache))
+            .unwrap();
         assert_eq!(report.deleted_count, 1);
         assert_eq!(report.cache_entries_removed, 1);
+        assert_eq!(report.html_entries_removed, 1);
         assert_eq!(report.failed, [] as [CleanupFailure; 0]);
 
         assert!(!wipe_path.exists());
@@ -883,6 +903,7 @@ mod tests {
         assert!(boss_dir.exists(), "empty/parent boss subfolder must remain");
         assert_eq!(index.entries().len(), 2);
         assert_eq!(cache.list_entries().len(), 2);
+        assert!(html_cache.is_empty());
     }
 
     #[test]
@@ -931,7 +952,7 @@ mod tests {
             skipped_pinned_count: 0,
             skipped_outside_root_count: 0,
         };
-        let report = index.execute_cleanup(&forged, None).unwrap();
+        let report = index.execute_cleanup(&forged, None, None).unwrap();
         assert_eq!(report.deleted_count, 0);
         assert_eq!(report.failed.len(), 1);
         assert!(outside_file.exists());
