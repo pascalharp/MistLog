@@ -5,7 +5,9 @@ pub const TEX_QUICK_ACCESS: &str = "TEX_MISTLOG_QA";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const TEX_QUICK_ACCESS_HOVER: &str = "TEX_MISTLOG_QA_HOVER";
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const QUICK_ACCESS_PNG: &[u8] = include_bytes!("../../../assets/icons/quick_access.png");
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const QUICK_ACCESS_HOVER_PNG: &[u8] =
     include_bytes!("../../../assets/icons/quick_access_hover.png");
 

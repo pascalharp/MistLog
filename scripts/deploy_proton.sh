@@ -24,7 +24,7 @@ fi
 cd "${REPO_ROOT}"
 cargo xwin build --release --target x86_64-pc-windows-msvc -p mistlog-addon
 
-SRC_DLL="${REPO_ROOT}/target/x86_64-pc-windows-msvc/release/mistlog_addon.dll"
+SRC_DLL="${REPO_ROOT}/target/x86_64-pc-windows-msvc/release/mistlog.dll"
 DEST_DLL="${GW2_ADDONS_DIR}/mistlog.dll"
 
 cp -f "${SRC_DLL}" "${DEST_DLL}"

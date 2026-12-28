@@ -1,7 +1,6 @@
+mod logging;
 mod textures;
 
-#[cfg(windows)]
-mod logging;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]
@@ -17,6 +16,7 @@ mod addon {
     use nexus::keybind::register_keybind_with_string;
     use nexus::paths::{get_addon_dir, get_game_dir};
     use nexus::quick_access::{add_quick_access, add_quick_access_context_menu};
+    use nexus::wnd_proc::register_wnd_proc;
     use nexus::{AddonFlags, UpdateProvider};
 
     use crate::logging;
@@ -56,7 +56,7 @@ mod addon {
             }
         };
 
-        state::register_escape_handlers();
+        runtime.push_revert(register_wnd_proc(state::on_wnd_proc).into_inner());
 
         runtime.push_revert(
             register_keybind_with_string(

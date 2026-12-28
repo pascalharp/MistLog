@@ -12,13 +12,13 @@ fmt:
 fmt-check:
   cargo fmt --all -- --check
 
-# Run strict Clippy lints on Linux-native crates
+# Run strict Clippy lints across the workspace
 lint:
-  cargo clippy --workspace --exclude mistlog-addon --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets -- -D warnings
 
-# Run unit and integration tests for Linux-native crates
+# Run unit, integration, and doc tests across the workspace
 test:
-  cargo test -p mistlog-core -p mistlog-cli
+  cargo test --workspace
 
 # Full local verification gate (run before committing)
 check: fmt-check lint test
