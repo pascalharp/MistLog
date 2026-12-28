@@ -42,6 +42,23 @@ impl Default for HtmlCacheIndex {
 /// LRU disk cache for generated Elite Insights offline HTML reports.
 ///
 /// Shared external JS/CSS assets live in `html_scripts/` and are never evicted by LRU cleanup.
+///
+/// # Examples
+///
+/// ```
+/// use std::fs;
+/// use mistlog_core::{CacheKey, HtmlCache};
+///
+/// let dir = tempfile::tempdir()?;
+/// let src = dir.path().join("report.html");
+/// fs::write(&src, b"<html>ok</html>")?;
+///
+/// let mut cache = HtmlCache::open(dir.path(), 50)?;
+/// let key = CacheKey::from_parts("sample", 15, 1_700_000_000);
+/// let stored = cache.put_file(&key, &src)?;
+/// assert_eq!(cache.get(&key)?, Some(stored));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct HtmlCache {
     html_dir: PathBuf,
     scripts_dir: PathBuf,

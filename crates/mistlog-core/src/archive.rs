@@ -219,6 +219,23 @@ impl Default for ArchiveStore {
     }
 }
 
+/// Persistent pure-Rust `postcard` index of discovered `ArcDPS` combat logs.
+///
+/// # Examples
+///
+/// ```
+/// use mistlog_core::{ArchiveFilter, ArchiveIndex};
+///
+/// let dir = tempfile::tempdir()?;
+/// let index = ArchiveIndex::open(dir.path().join("archive_index.bin"))?;
+/// let matches: Vec<_> = index
+///     .entries()
+///     .iter()
+///     .filter(|e| ArchiveFilter::default().matches(e, 0))
+///     .collect();
+/// assert!(matches.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct ArchiveIndex {
     index_path: PathBuf,
     entries: Vec<ArchiveEntry>,

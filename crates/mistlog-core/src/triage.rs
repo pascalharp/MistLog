@@ -102,10 +102,69 @@ impl RawLifecycleEvent {
     }
 }
 
-/// Returns the first `max_incidents` chronological failure incidents in `phase_idx`, merging a
-/// player's Down and subsequent Death into one [`TriageIncidentKind::DownToDeath`] incident when
-/// no `"Got up"` occurred in between, and attaching non-status mechanics within `±window_ms` of
-/// the anchor timestamp (down time if present, else death time).
+/// Returns the first `max_incidents` chronological failure incidents touching `phase_idx` (where
+/// either the down timestamp or the death timestamp falls inside `[phase.start_ms, phase.end_ms]`).
+///
+/// Merges a player's Down and subsequent Death into one [`TriageIncidentKind::DownToDeath`]
+/// incident when no `"Got up"` occurred in between (falling back to [`DeathEvent::to_down`] when
+/// `"Downed"` is absent from `report.downs`), and attaches non-status mechanics within `±window_ms`
+/// of either the anchor timestamp or the death timestamp.
+///
+/// # Examples
+///
+/// ```
+/// use mistlog_core::{
+///     CACHE_SCHEMA_VERSION, CompactReport, DeathEvent, DownEvent, EncounterMeta, EncounterMode,
+///     PhaseSummary, PlayerInfo, Profession, TimelineData, TriageIncidentKind, phase_wipe_triage,
+/// };
+///
+/// let report = CompactReport {
+///     schema_version: CACHE_SCHEMA_VERSION,
+///     encounter: EncounterMeta {
+///         name: "Example".to_owned(),
+///         trigger_id: 15438,
+///         ei_log_id: 0,
+///         mode: EncounterMode::Normal,
+///         success: false,
+///         targetless: false,
+///         duration_ms: 20_000,
+///         wipe_hp_percent: Some(42.0),
+///         primary_target_name: None,
+///         time_start_std: String::new(),
+///         arc_version: String::new(),
+///         ei_version: String::new(),
+///         recorded_by: String::new(),
+///     },
+///     players: vec![PlayerInfo {
+///         name: "Alice".to_owned(),
+///         account: "Alice.1234".to_owned(),
+///         group: 1,
+///         profession: Profession::Chronomancer,
+///     }],
+///     phases: vec![PhaseSummary {
+///         name: "Full Fight".to_owned(),
+///         start_ms: 0,
+///         end_ms: 20_000,
+///         breakbar_phase: false,
+///         target_indices: vec![],
+///         players: vec![],
+///     }],
+///     mechanics: vec![],
+///     downs: vec![DownEvent { player_index: 0, time_ms: 5_000 }],
+///     got_ups: vec![],
+///     deaths: vec![DeathEvent {
+///         player_index: 0,
+///         death_time_ms: 9_000,
+///         to_down: vec![],
+///         to_kill: vec![],
+///     }],
+///     timeline: TimelineData::default(),
+/// };
+///
+/// let incidents = phase_wipe_triage(&report, 0, 3, 5_000);
+/// assert_eq!(incidents.len(), 1);
+/// assert_eq!(incidents[0].kind, TriageIncidentKind::DownToDeath);
+/// ```
 pub fn phase_wipe_triage(
     report: &CompactReport,
     phase_idx: usize,
@@ -119,9 +178,9 @@ pub fn phase_wipe_triage(
         return Vec::new();
     }
 
+    let in_phase = |t: i64| t >= phase.start_ms && t <= phase.end_ms;
     let mut incidents = merge_lifecycle_incidents(report);
-    incidents
-        .retain(|inc| inc.anchor_time_ms >= phase.start_ms && inc.anchor_time_ms <= phase.end_ms);
+    incidents.retain(|inc| in_phase(inc.anchor_time_ms) || inc.death_time_ms.is_some_and(in_phase));
     incidents.sort_by(|a, b| {
         a.anchor_time_ms
             .cmp(&b.anchor_time_ms)
@@ -168,7 +227,7 @@ fn merge_lifecycle_incidents(report: &CompactReport) -> Vec<TriageIncident> {
                 .cmp(&b.time_ms())
                 .then_with(|| a.sort_rank().cmp(&b.sort_rank()))
         });
-        push_player_incidents(player_index, &events, &mut incidents);
+        push_player_incidents(player_index, &events, &report.deaths, &mut incidents);
     }
     incidents
 }
@@ -176,6 +235,7 @@ fn merge_lifecycle_incidents(report: &CompactReport) -> Vec<TriageIncident> {
 fn push_player_incidents(
     player_index: usize,
     events: &[RawLifecycleEvent],
+    deaths: &[crate::model::DeathEvent],
     out: &mut Vec<TriageIncident>,
 ) {
     let mut active_down: Option<i64> = None;
@@ -195,12 +255,16 @@ fn push_player_incidents(
                 time_ms,
                 death_index,
             } => {
-                let (kind, anchor_time_ms, down_time_ms) = if let Some(down_t) = active_down.take()
-                {
-                    (TriageIncidentKind::DownToDeath, down_t, Some(down_t))
-                } else {
-                    (TriageIncidentKind::InstantDeath, time_ms, None)
-                };
+                let fallback_down = deaths
+                    .get(death_index)
+                    .and_then(|d| d.to_down.iter().map(|h| h.time_ms).max())
+                    .filter(|&t| t <= time_ms);
+                let (kind, anchor_time_ms, down_time_ms) =
+                    if let Some(down_t) = active_down.take().or(fallback_down) {
+                        (TriageIncidentKind::DownToDeath, down_t, Some(down_t))
+                    } else {
+                        (TriageIncidentKind::InstantDeath, time_ms, None)
+                    };
                 out.push(TriageIncident {
                     player_index,
                     kind,
@@ -248,13 +312,16 @@ fn find_nearby_mechanics(
             if hit.actor != player.name {
                 continue;
             }
-            let delta = hit.time_ms.saturating_sub(inc.anchor_time_ms);
-            if delta.saturating_abs() <= abs_window {
+            let delta_anchor = hit.time_ms.saturating_sub(inc.anchor_time_ms);
+            let within_death = inc
+                .death_time_ms
+                .is_some_and(|dt| hit.time_ms.saturating_sub(dt).saturating_abs() <= abs_window);
+            if delta_anchor.saturating_abs() <= abs_window || within_death {
                 nearby.push(CorrelatedMechanic {
                     name: mech.name.clone(),
                     full_name: mech.full_name.clone(),
                     time_ms: hit.time_ms,
-                    delta_ms: delta,
+                    delta_ms: delta_anchor,
                 });
             }
         }
@@ -695,5 +762,130 @@ mod tests {
         let active = phase_subgroup_boons(&report, 0, true);
         assert!((active.subgroups[0].average.quickness - 80.0).abs() < 0.01);
         assert!((active.squad_average.quickness - 70.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn retains_cross_phase_down_to_death_in_death_phase_and_correlates_kill_mechanic() {
+        let mut report = base_report();
+        report.phases = vec![
+            PhaseSummary {
+                name: "Phase 1".to_owned(),
+                start_ms: 0,
+                end_ms: 60_000,
+                breakbar_phase: false,
+                target_indices: vec![0],
+                players: Vec::new(),
+            },
+            PhaseSummary {
+                name: "Phase 2".to_owned(),
+                start_ms: 60_000,
+                end_ms: 120_000,
+                breakbar_phase: false,
+                target_indices: vec![0],
+                players: Vec::new(),
+            },
+        ];
+        report.downs = vec![DownEvent {
+            player_index: 0,
+            time_ms: 59_000,
+        }];
+        report.got_ups = Vec::new();
+        report.deaths = vec![DeathEvent {
+            player_index: 0,
+            death_time_ms: 68_000,
+            to_down: Vec::new(),
+            to_kill: Vec::new(),
+        }];
+        report.mechanics = vec![MechanicSummary {
+            name: "Slam".to_owned(),
+            full_name: "Lethal Slam".to_owned(),
+            description: String::new(),
+            severity: "high".to_owned(),
+            hits: vec![MechanicHit {
+                time_ms: 67_500,
+                actor: "Alice".to_owned(),
+            }],
+        }];
+
+        let phase2 = phase_wipe_triage(&report, 1, 3, 5_000);
+        assert_eq!(phase2.len(), 1);
+        assert_eq!(phase2[0].kind, TriageIncidentKind::DownToDeath);
+        assert_eq!(phase2[0].down_time_ms, Some(59_000));
+        assert_eq!(phase2[0].death_time_ms, Some(68_000));
+        assert_eq!(phase2[0].nearby_mechanics.len(), 1);
+        assert_eq!(phase2[0].nearby_mechanics[0].name, "Slam");
+        assert_eq!(phase2[0].nearby_mechanics[0].time_ms, 67_500);
+    }
+
+    #[test]
+    fn correlates_bleed_out_mechanic_near_death_timestamp_beyond_down_window() {
+        let mut report = base_report();
+        report.downs = vec![DownEvent {
+            player_index: 0,
+            time_ms: 10_000,
+        }];
+        report.got_ups = Vec::new();
+        report.deaths = vec![DeathEvent {
+            player_index: 0,
+            death_time_ms: 25_000,
+            to_down: Vec::new(),
+            to_kill: Vec::new(),
+        }];
+        report.mechanics = vec![MechanicSummary {
+            name: "Bleed".to_owned(),
+            full_name: "Fatal Bleed".to_owned(),
+            description: String::new(),
+            severity: "high".to_owned(),
+            hits: vec![MechanicHit {
+                time_ms: 24_000,
+                actor: "Alice".to_owned(),
+            }],
+        }];
+
+        let incidents = phase_wipe_triage(&report, 0, 3, 5_000);
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].nearby_mechanics.len(), 1);
+        assert_eq!(incidents[0].nearby_mechanics[0].name, "Bleed");
+        assert_eq!(incidents[0].nearby_mechanics[0].time_ms, 24_000);
+    }
+
+    #[test]
+    fn falls_back_to_death_event_to_down_when_downed_mechanic_is_absent() {
+        let mut report = base_report();
+        report.downs = Vec::new();
+        report.got_ups = Vec::new();
+        report.mechanics = Vec::new();
+        report.deaths = vec![DeathEvent {
+            player_index: 0,
+            death_time_ms: 15_000,
+            to_down: vec![
+                crate::model::DeathHit {
+                    time_ms: 11_000,
+                    relative_ms: -4_000,
+                    skill_id: 1,
+                    skill_name: "Hit 1".to_owned(),
+                    indirect: false,
+                    source: "Boss".to_owned(),
+                    damage: 5_000,
+                },
+                crate::model::DeathHit {
+                    time_ms: 12_000,
+                    relative_ms: -3_000,
+                    skill_id: 2,
+                    skill_name: "Hit 2".to_owned(),
+                    indirect: false,
+                    source: "Boss".to_owned(),
+                    damage: 8_000,
+                },
+            ],
+            to_kill: Vec::new(),
+        }];
+
+        let incidents = phase_wipe_triage(&report, 0, 3, 5_000);
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].kind, TriageIncidentKind::DownToDeath);
+        assert_eq!(incidents[0].anchor_time_ms, 12_000);
+        assert_eq!(incidents[0].down_time_ms, Some(12_000));
+        assert_eq!(incidents[0].death_time_ms, Some(15_000));
     }
 }

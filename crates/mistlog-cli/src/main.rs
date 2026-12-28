@@ -169,8 +169,7 @@ fn run_archive_dry_run(args: &[String]) -> Result<()> {
 
     let mut filter = ArchiveFilter::default();
     let mut i = 1usize;
-    while i < args.len() {
-        let flag = args[i].as_str();
+    while let Some(flag) = args.get(i).map(String::as_str) {
         let val = args
             .get(i + 1)
             .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))?;
@@ -253,12 +252,18 @@ fn run_triage(json_path: &Path, phase_idx: usize) -> Result<()> {
 
     println!("Tab 1 - Phase DPS & CC:");
     for st in &phase.players {
-        let p = &report.players[st.player_index];
+        let (group, name, profession) = report.players.get(st.player_index).map_or_else(
+            || {
+                (
+                    0,
+                    format!("<unknown player #{}>", st.player_index),
+                    "Unknown".to_owned(),
+                )
+            },
+            |p| (p.group, p.name.clone(), p.profession.to_string()),
+        );
         println!(
-            "  Sub {} | {} ({}) | Tgt={} All={} | CC={:.1} | D/X={}/{} | Res={} ({:.2}s)",
-            p.group,
-            p.name,
-            p.profession,
+            "  Sub {group} | {name} ({profession}) | Tgt={} All={} | CC={:.1} | D/X={}/{} | Res={} ({:.2}s)",
             st.target_dps,
             st.all_dps,
             st.target_breakbar,
@@ -292,15 +297,18 @@ fn run_triage(json_path: &Path, phase_idx: usize) -> Result<()> {
     );
     println!("Tab 3 - Wipe Triage (first {}):", incidents.len());
     for inc in &incidents {
-        let player = &report.players[inc.player_index];
+        let player_name = report.players.get(inc.player_index).map_or_else(
+            || format!("<unknown player #{}>", inc.player_index),
+            |p| p.name.clone(),
+        );
         let kind = match inc.kind {
             TriageIncidentKind::Downed => "Downed",
             TriageIncidentKind::DownToDeath => "Down->Dead",
             TriageIncidentKind::InstantDeath => "InstantDeath",
         };
         println!(
-            "  t={}ms | {} | {kind} (down={:?}, death={:?})",
-            inc.anchor_time_ms, player.name, inc.down_time_ms, inc.death_time_ms
+            "  t={}ms | {player_name} | {kind} (down={:?}, death={:?})",
+            inc.anchor_time_ms, inc.down_time_ms, inc.death_time_ms
         );
         for m in &inc.nearby_mechanics {
             println!("    mech: {} ({:+}ms)", m.name, m.delta_ms);
