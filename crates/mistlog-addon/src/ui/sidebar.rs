@@ -7,12 +7,12 @@ use nexus::imgui::{
 };
 
 use crate::format::{
-    format_compact_time, format_duration_mmss, format_full_time, format_mode_tag, format_res_cell,
-    outcome_sort_key,
+    format_compact_time, format_duration_mmss, format_full_time, format_res_cell, outcome_sort_key,
 };
 use crate::state::{EngineCommand, UiSnapshot, send_command};
 use crate::ui::widgets::{
-    COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, disclosure_toggle, render_spinner, toggle_pill,
+    COLOR_ACCENT_HOVER, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line,
+    disclosure_toggle, render_spinner, toggle_pill,
 };
 
 const COL_TIME: usize = 0;
@@ -173,13 +173,8 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     ui.same_line_with_spacing(0.0, 4.0);
     toggle_pill(ui, "Other", &mut state.show_other);
 
-    let reset_w = ui.calc_text_size("Reset")[0] + 12.0;
-    let avail = ui.content_region_avail()[0];
-    if avail > reset_w + 4.0 {
-        ui.same_line_with_spacing(0.0, (avail - reset_w).max(4.0));
-    } else {
-        ui.same_line_with_spacing(0.0, 4.0);
-    }
+    let reset_w = ui.calc_text_size("Reset")[0] + 14.0;
+    align_right_on_same_line(ui, reset_w, 4.0);
     if ui.button("Reset") {
         state.reset_filters();
     }
@@ -192,14 +187,27 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
         "More filter options",
         &mut state.more_filters_open,
     );
-    let count_w = ui.calc_text_size(&count_text)[0];
-    let avail2 = ui.content_region_avail()[0];
-    if avail2 > count_w + 4.0 {
-        ui.same_line_with_spacing(0.0, (avail2 - count_w).max(4.0));
+
+    if let Some((done, total)) = snap.batch_progress {
+        let prog_text = format!("{done}/{total} | {count_text}");
+        let group_w = 14.0 + 4.0 + ui.calc_text_size(&prog_text)[0];
+        align_right_on_same_line(ui, group_w, 6.0);
+        let cur = ui.cursor_pos();
+        ui.set_cursor_pos([cur[0], cur[1] + 2.0]);
+        render_spinner(ui, 5.0, 1.5, COLOR_ACCENT_HOVER);
+        if ui.is_item_hovered() {
+            ui.tooltip_text("Background-parsing unparsed logs while GW2EICLI is idle");
+        }
+        ui.same_line_with_spacing(0.0, 4.0);
+        ui.text_colored(COLOR_TEXT_MUTED, &prog_text);
+        if ui.is_item_hovered() {
+            ui.tooltip_text("Background-parsing unparsed logs while GW2EICLI is idle");
+        }
     } else {
-        ui.same_line_with_spacing(0.0, 6.0);
+        let count_w = ui.calc_text_size(&count_text)[0];
+        align_right_on_same_line(ui, count_w, 6.0);
+        ui.text_colored(COLOR_TEXT_MUTED, &count_text);
     }
-    ui.text_colored(COLOR_TEXT_MUTED, &count_text);
 
     if state.more_filters_open {
         ui.text_disabled("Fine-grained search, date & outcome filters arriving soon.");
@@ -300,13 +308,9 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
         render_log_tooltip(ui, entry);
     }
 
-    // Col 1: Boss (+ CM/LM tag once parsed)
+    // Col 1: Boss (plain EI fightName)
     ui.table_next_column();
-    if let Some(tag) = entry.outcome.as_ref().and_then(|o| format_mode_tag(o.mode)) {
-        ui.text(format!("{} [{tag}]", entry.boss_name));
-    } else {
-        ui.text(&entry.boss_name);
-    }
+    ui.text(&entry.boss_name);
 
     // Col 2: Duration (right-aligned)
     ui.table_next_column();
@@ -348,11 +352,6 @@ fn render_right_aligned_text(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
 }
 
 fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
-    let mode_suffix = entry
-        .outcome
-        .as_ref()
-        .and_then(|o| format_mode_tag(o.mode))
-        .map_or_else(String::new, |tag| format!(" [{tag}]"));
     let ts = format_full_time(entry.timestamp, None);
     let size_kb = entry.size_bytes / 1024;
     let dur = entry.display_duration_ms().map_or_else(
@@ -379,7 +378,7 @@ fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
     );
 
     ui.tooltip_text(format!(
-        "{}{mode_suffix}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}",
+        "{}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}",
         entry.boss_name, entry.category
     ));
 }

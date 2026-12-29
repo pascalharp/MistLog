@@ -1,4 +1,6 @@
-use mistlog_core::{CachedOutcome, EncounterMode, LogTimestamp};
+use std::path::Path;
+
+use mistlog_core::{CachedOutcome, LogTimestamp};
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_compact_time(ts: Option<LogTimestamp>, modified_unix_secs: u64) -> String {
@@ -81,12 +83,24 @@ pub fn format_banner_outcome(success: bool, wipe_hp_percent: Option<f32>) -> Str
     }
 }
 
+/// Converts a local filesystem path into a browser-compatible `file://` URL.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn format_mode_tag(mode: EncounterMode) -> Option<&'static str> {
-    match mode {
-        EncounterMode::Normal => None,
-        EncounterMode::Challenge => Some("CM"),
-        EncounterMode::LegendaryChallenge => Some("LM"),
+pub fn format_local_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let normalized = raw.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    for ch in normalized.chars() {
+        match ch {
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            other => encoded.push(other),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
     }
 }
 
@@ -103,6 +117,8 @@ pub fn outcome_sort_key(outcome: Option<&CachedOutcome>) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use mistlog_core::EncounterMode;
+
     use super::*;
 
     #[test]
@@ -178,16 +194,24 @@ mod tests {
         assert_eq!(format_banner_outcome(true, None), "KILL");
         assert_eq!(format_banner_outcome(false, Some(44.2)), "WIPE - 44.2% HP");
         assert_eq!(format_banner_outcome(false, None), "WIPE");
-        assert_eq!(format_mode_tag(EncounterMode::Normal), None);
-        assert_eq!(format_mode_tag(EncounterMode::Challenge), Some("CM"));
-        assert_eq!(
-            format_mode_tag(EncounterMode::LegendaryChallenge),
-            Some("LM")
-        );
 
         assert!(outcome_sort_key(Some(&kill)) < outcome_sort_key(Some(&low_wipe)));
         assert!(outcome_sort_key(Some(&low_wipe)) < outcome_sort_key(Some(&high_wipe)));
         assert!(outcome_sort_key(Some(&high_wipe)) < outcome_sort_key(Some(&unknown_wipe)));
         assert!(outcome_sort_key(Some(&unknown_wipe)) < outcome_sort_key(None));
+    }
+
+    #[test]
+    fn formats_local_file_urls_for_windows_and_unix_paths() {
+        let win = Path::new(r"C:\Program Files\Guild Wars 2\addons\mistlog\cache\html\abc.html");
+        assert_eq!(
+            format_local_file_url(win),
+            "file:///C:/Program%20Files/Guild%20Wars%202/addons/mistlog/cache/html/abc.html"
+        );
+        let unix = Path::new("/home/ph/report #1%2.html");
+        assert_eq!(
+            format_local_file_url(unix),
+            "file:///home/ph/report%20%231%252.html"
+        );
     }
 }

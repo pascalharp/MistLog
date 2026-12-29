@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -70,6 +70,7 @@ pub struct UiSnapshot {
     pub report_cache_count: usize,
     pub html_cache_count: usize,
     pub html_cache_bytes: u64,
+    pub html_cached_paths: Arc<HashMap<CacheKey, PathBuf>>,
     pub ei_status: Option<EiRuntimeStatus>,
     pub ei_latest_release: Option<EiReleaseInfo>,
     pub ei_update_available: bool,
@@ -100,6 +101,7 @@ impl UiSnapshot {
             report_cache_count: 0,
             html_cache_count: 0,
             html_cache_bytes: 0,
+            html_cached_paths: Arc::new(HashMap::new()),
             ei_status: None,
             ei_latest_release: None,
             ei_update_available: false,
@@ -233,6 +235,7 @@ enum InternalEvent {
 }
 
 struct ActiveJob {
+    key: CacheKey,
     priority: JobPriority,
     cancel: CancellationToken,
 }
@@ -333,9 +336,12 @@ impl EngineContext {
         let report_count = lock_unpoisoned(&self.report_cache)
             .as_ref()
             .map_or(0, |c| c.list_entries().len());
-        let (html_count, html_bytes) = lock_unpoisoned(&self.html_cache)
+        let (html_count, html_bytes, html_paths) = lock_unpoisoned(&self.html_cache)
             .as_ref()
-            .map_or((0, 0), |c| (c.len(), c.total_bytes()));
+            .map_or((0, 0, HashMap::new()), |c| {
+                (c.len(), c.total_bytes(), c.cached_paths())
+            });
+        let html_paths = Arc::new(html_paths);
 
         update_snapshot(&self.snapshot, |snap| {
             snap.archive_entries = entries;
@@ -343,6 +349,7 @@ impl EngineContext {
             snap.report_cache_count = report_count;
             snap.html_cache_count = html_count;
             snap.html_cache_bytes = html_bytes;
+            snap.html_cached_paths = html_paths;
         });
     }
 
@@ -438,6 +445,7 @@ impl EngineContext {
                 if let Some(entry) = newest_new {
                     self.maybe_auto_enqueue(&entry);
                 }
+                self.maybe_enqueue_idle_backlog();
             }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "archive rescan failed");
@@ -510,13 +518,54 @@ impl EngineContext {
         self.maybe_spawn_next_job();
     }
 
-    fn enqueue(&mut self, item: WorkItem) {
-        let already_queued = self
-            .high_queue
+    fn is_key_queued_or_active(&self, key: &CacheKey, is_html: bool) -> bool {
+        let active_match = !is_html && self.active_job.as_ref().is_some_and(|job| &job.key == key);
+        active_match
+            || self
+                .high_queue
+                .iter()
+                .chain(self.low_queue.iter())
+                .any(|existing| existing.is_html() == is_html && existing.key() == key)
+    }
+
+    fn maybe_enqueue_idle_backlog(&mut self) {
+        if !self.config.auto_parse_backlog
+            || !matches!(self.ei_status, Some(EiRuntimeStatus::Ready { .. }))
+        {
+            return;
+        }
+        let limit = if self.config.max_backlog_parse_count == 0 {
+            usize::MAX
+        } else {
+            self.config.max_backlog_parse_count
+        };
+
+        let candidates: Vec<CacheKey> = lock_unpoisoned(&self.archive)
+            .entries()
             .iter()
-            .chain(self.low_queue.iter())
-            .any(|existing| existing.is_html() == item.is_html() && existing.key() == item.key());
-        if already_queued {
+            .filter(|entry| {
+                entry.outcome.is_none()
+                    && self
+                        .config
+                        .eligible_for_backlog_parse(entry.category, entry.size_bytes)
+            })
+            .take(limit)
+            .map(|entry| entry.key.clone())
+            .collect();
+
+        let keys: Vec<CacheKey> = candidates
+            .into_iter()
+            .filter(|key| !self.is_key_queued_or_active(key, false))
+            .collect();
+
+        if !keys.is_empty() {
+            tracing::info!(count = keys.len(), "enqueuing idle backlog logs");
+            self.handle_start_batch(keys);
+        }
+    }
+
+    fn enqueue(&mut self, item: WorkItem) {
+        if self.is_key_queued_or_active(item.key(), item.is_html()) {
             return;
         }
 
@@ -565,6 +614,7 @@ impl EngineContext {
             return;
         };
 
+        let active_key = item.key().clone();
         let priority = item.priority();
         let job_cancel = self.root_cancel.child_token();
         let task_cancel = job_cancel.clone();
@@ -614,6 +664,7 @@ impl EngineContext {
         }
 
         self.active_job = Some(ActiveJob {
+            key: active_key,
             priority,
             cancel: job_cancel,
         });
@@ -943,6 +994,9 @@ impl EngineContext {
                 snap.parse_error = None;
             }
         });
+        if is_ready {
+            self.maybe_enqueue_idle_backlog();
+        }
     }
 
     fn handle_parse_request(
@@ -1023,8 +1077,16 @@ impl EngineContext {
         if !matches!(self.ei_status, Some(EiRuntimeStatus::Ready { .. })) {
             return;
         }
+        let batch_active = self.low_queue.iter().any(|item| !item.is_html())
+            || self
+                .active_job
+                .as_ref()
+                .is_some_and(|job| job.priority == JobPriority::Low);
         let mut added = 0usize;
         for key in keys {
+            if self.is_key_queued_or_active(&key, false) {
+                continue;
+            }
             let entry_opt = lock_unpoisoned(&self.archive).get(&key).cloned();
             if let Some(entry) = entry_opt {
                 self.enqueue(WorkItem::Parse {
@@ -1039,7 +1101,12 @@ impl EngineContext {
             }
         }
         if added > 0 {
-            self.batch_total = self.batch_total.saturating_add(added);
+            if batch_active {
+                self.batch_total = self.batch_total.saturating_add(added);
+            } else {
+                self.batch_done = 0;
+                self.batch_total = added;
+            }
             self.maybe_spawn_next_job();
         }
     }
@@ -1100,6 +1167,11 @@ impl EngineContext {
         let report_cache_changed = new_cfg.cache_max_entries != self.config.cache_max_entries
             || new_cfg.cache_max_mb != self.config.cache_max_mb;
         let html_cache_changed = new_cfg.html_cache_max_mb != self.config.html_cache_max_mb;
+        let prev_backlog = self.config.auto_parse_backlog;
+        let backlog_settings_changed = new_cfg.auto_parse_backlog != prev_backlog
+            || new_cfg.max_backlog_parse_count != self.config.max_backlog_parse_count
+            || new_cfg.max_auto_parse_mb != self.config.max_auto_parse_mb
+            || new_cfg.auto_parse_categories != self.config.auto_parse_categories;
 
         let config_path = self.addon_dir.join("config.json");
         let cfg_to_save = new_cfg.clone();
@@ -1186,6 +1258,22 @@ impl EngineContext {
                 snap.ei_update_available = update_avail;
             });
         }
+
+        if backlog_settings_changed {
+            self.sync_backlog_after_config();
+        }
+    }
+
+    fn sync_backlog_after_config(&mut self) {
+        if self.config.auto_parse_backlog {
+            self.maybe_enqueue_idle_backlog();
+        } else {
+            self.low_queue.clear();
+            self.batch_total = 0;
+            self.batch_done = 0;
+            self.cancel_low_priority_job();
+            self.publish_batch_progress();
+        }
     }
 
     fn handle_internal_event(&mut self, event: InternalEvent) {
@@ -1241,6 +1329,7 @@ impl EngineContext {
                 match result {
                     Ok((tag, status)) => {
                         tracing::info!(version = %tag, ?status, "GW2EICLI install/update finished");
+                        let is_ready = matches!(status, EiRuntimeStatus::Ready { .. });
                         self.ei_status = Some(status.clone());
                         update_snapshot(&self.snapshot, |snap| {
                             snap.ei_install_in_progress = false;
@@ -1249,6 +1338,9 @@ impl EngineContext {
                             snap.ei_action_message = Some(format!("Installed GW2EICLI {tag}."));
                             snap.parse_error = None;
                         });
+                        if is_ready {
+                            self.maybe_enqueue_idle_backlog();
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "GW2EICLI install/update failed");
@@ -1501,8 +1593,12 @@ async fn run_engine(
     if let Some(manager) = ctx.ei_manager.clone() {
         let status = manager.probe_health(&ctx.config).await;
         tracing::info!(?status, "probed GW2EICLI runtime health");
+        let is_ready = matches!(status, EiRuntimeStatus::Ready { .. });
         ctx.ei_status = Some(status.clone());
         update_snapshot(&ctx.snapshot, |snap| snap.ei_status = Some(status));
+        if is_ready {
+            ctx.maybe_enqueue_idle_backlog();
+        }
         ctx.spawn_ei_update_check();
     }
 

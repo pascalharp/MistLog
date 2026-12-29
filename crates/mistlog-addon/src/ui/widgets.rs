@@ -1,6 +1,6 @@
 use std::f32::consts::{PI, TAU};
 
-use nexus::imgui::{StyleColor, Ui};
+use nexus::imgui::{MouseButton, StyleColor, Ui};
 
 pub const COLOR_ACCENT: [f32; 4] = [0.24, 0.48, 0.78, 1.0];
 pub const COLOR_ACCENT_HOVER: [f32; 4] = [0.30, 0.56, 0.88, 1.0];
@@ -9,7 +9,6 @@ pub const COLOR_MUTED_BTN_HOVER: [f32; 4] = [0.24, 0.26, 0.30, 0.95];
 pub const COLOR_TEXT_MUTED: [f32; 4] = [0.60, 0.62, 0.66, 1.0];
 pub const COLOR_KILL: [f32; 4] = [0.45, 0.90, 0.55, 1.0];
 pub const COLOR_WIPE: [f32; 4] = [0.95, 0.48, 0.42, 1.0];
-pub const COLOR_WARN: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
 pub const COLOR_DANGER_BG: [f32; 4] = [0.62, 0.20, 0.18, 0.95];
 pub const COLOR_DANGER_BG_HOVER: [f32; 4] = [0.76, 0.25, 0.22, 1.0];
 
@@ -144,6 +143,161 @@ pub fn toggle_pill(ui: &Ui<'_>, label: &str, active: &mut bool) -> bool {
         return true;
     }
     false
+}
+
+/// Moves the cursor onto the current line and right-aligns an item (or group) of `item_width`
+/// against the right edge of the available content region, preserving at least `min_gap`.
+pub fn align_right_on_same_line(ui: &Ui<'_>, item_width: f32, min_gap: f32) {
+    ui.same_line_with_spacing(0.0, min_gap);
+    let avail = ui.content_region_avail()[0];
+    if avail > item_width {
+        let cur = ui.cursor_pos();
+        ui.set_cursor_pos([cur[0] + avail - item_width, cur[1]]);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionButtonState {
+    Idle,
+    Busy,
+    Ready,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionButtonClick {
+    None,
+    Left,
+    Right,
+}
+
+fn status_button_palette(
+    state: ActionButtonState,
+    hovered: bool,
+    active: bool,
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    match state {
+        ActionButtonState::Disabled => (
+            [0.16, 0.17, 0.19, 0.55],
+            [0.28, 0.30, 0.34, 0.50],
+            [0.48, 0.50, 0.54, 0.75],
+        ),
+        ActionButtonState::Idle if active => {
+            (COLOR_ACCENT, COLOR_ACCENT_HOVER, [1.0, 1.0, 1.0, 1.0])
+        }
+        ActionButtonState::Idle if hovered => {
+            (COLOR_MUTED_BTN_HOVER, COLOR_ACCENT, [0.96, 0.97, 0.99, 1.0])
+        }
+        ActionButtonState::Idle => (
+            COLOR_MUTED_BTN,
+            [0.32, 0.34, 0.38, 0.75],
+            [0.80, 0.82, 0.86, 1.0],
+        ),
+        ActionButtonState::Busy => (
+            [0.18, 0.24, 0.34, 0.90],
+            COLOR_ACCENT,
+            [0.95, 0.97, 1.0, 1.0],
+        ),
+        ActionButtonState::Ready if active => {
+            ([0.24, 0.52, 0.34, 0.65], COLOR_KILL, [0.98, 1.0, 0.98, 1.0])
+        }
+        ActionButtonState::Ready if hovered => (
+            [0.20, 0.44, 0.28, 0.52],
+            COLOR_KILL,
+            [0.95, 0.98, 0.96, 1.0],
+        ),
+        ActionButtonState::Ready => (
+            [0.16, 0.36, 0.23, 0.38],
+            COLOR_KILL,
+            [0.92, 0.96, 0.93, 1.0],
+        ),
+    }
+}
+
+/// Renders a fixed-width pill button with a permanent leading status dot/ring/spinner slot so
+/// state transitions (`Idle -> Busy -> Ready`) never shift neighboring toolbar controls.
+pub fn status_action_button(
+    ui: &Ui<'_>,
+    id: &str,
+    label: &str,
+    state: ActionButtonState,
+    tooltip: &str,
+) -> ActionButtonClick {
+    let frame_h = ui.frame_height();
+    let radius = 4.5_f32;
+    let dot_d = radius * 2.0;
+    let pad_x = 8.0_f32;
+    let gap = 6.0_f32;
+    let text_size = ui.calc_text_size(label);
+    let width = pad_x + dot_d + gap + text_size[0] + pad_x;
+
+    let pos = ui.cursor_screen_pos();
+    let left_clicked = ui.invisible_button(id, [width, frame_h]);
+    let hovered = ui.is_item_hovered();
+    let active = ui.is_item_active();
+    let right_clicked = hovered && ui.is_item_clicked_with_button(MouseButton::Right);
+
+    let (bg, border, text_color) = status_button_palette(state, hovered, active);
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], border)
+        .rounding(3.0)
+        .build();
+
+    let center = [pos[0] + pad_x + radius, pos[1] + frame_h * 0.5];
+    match state {
+        ActionButtonState::Idle => {
+            draw.add_circle(center, radius, COLOR_TEXT_MUTED)
+                .thickness(1.4)
+                .num_segments(16)
+                .build();
+        }
+        ActionButtonState::Disabled => {
+            draw.add_circle(center, radius, [0.45, 0.47, 0.51, 0.65])
+                .thickness(1.2)
+                .num_segments(16)
+                .build();
+        }
+        ActionButtonState::Busy => {
+            draw_spinner_at(&draw, ui.time(), center, radius, 1.6, COLOR_ACCENT_HOVER);
+        }
+        ActionButtonState::Ready => {
+            draw.add_circle(center, radius, COLOR_KILL)
+                .filled(true)
+                .num_segments(16)
+                .build();
+        }
+    }
+
+    draw.add_text(
+        [
+            pos[0] + pad_x + dot_d + gap,
+            pos[1] + (frame_h - text_size[1]) * 0.5,
+        ],
+        text_color,
+        label,
+    );
+
+    if hovered && !tooltip.is_empty() {
+        ui.tooltip_text(tooltip);
+    }
+
+    match state {
+        ActionButtonState::Disabled | ActionButtonState::Busy => ActionButtonClick::None,
+        ActionButtonState::Idle | ActionButtonState::Ready => {
+            if left_clicked {
+                ActionButtonClick::Left
+            } else if right_clicked {
+                ActionButtonClick::Right
+            } else {
+                ActionButtonClick::None
+            }
+        }
+    }
 }
 
 /// Renders a muted button simulating `ImGui` 1.80 disabled state with a hover tooltip.

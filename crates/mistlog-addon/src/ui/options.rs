@@ -16,6 +16,7 @@ struct OptionsDraft {
     custom_logs_dir: String,
     custom_ei_path: String,
     max_auto_parse_mb: i32,
+    max_backlog_parse_count: i32,
     ei_memory_limit_mb: i32,
     cache_max_entries: i32,
     cache_max_mb: i32,
@@ -32,6 +33,7 @@ impl OptionsDraft {
             custom_logs_dir: String::new(),
             custom_ei_path: String::new(),
             max_auto_parse_mb: 25,
+            max_backlog_parse_count: 50,
             ei_memory_limit_mb: 2048,
             cache_max_entries: 200,
             cache_max_mb: 100,
@@ -53,6 +55,7 @@ impl OptionsDraft {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         self.max_auto_parse_mb = u64_to_i32(cfg.max_auto_parse_mb);
+        self.max_backlog_parse_count = usize_to_i32(cfg.max_backlog_parse_count);
         self.ei_memory_limit_mb = u64_to_i32(cfg.ei_memory_limit_mb);
         self.cache_max_entries = usize_to_i32(cfg.cache_max_entries);
         self.cache_max_mb = u64_to_i32(cfg.cache_max_mb);
@@ -65,6 +68,7 @@ impl OptionsDraft {
         next.custom_logs_dir = opt_path(&self.custom_logs_dir);
         next.custom_ei_path = opt_path(&self.custom_ei_path);
         next.max_auto_parse_mb = i32_to_u64(self.max_auto_parse_mb);
+        next.max_backlog_parse_count = i32_to_usize(self.max_backlog_parse_count);
         next.ei_memory_limit_mb = i32_to_u64(self.ei_memory_limit_mb).max(256);
         next.cache_max_entries = i32_to_usize(self.cache_max_entries);
         next.cache_max_mb = i32_to_u64(self.cache_max_mb);
@@ -304,7 +308,15 @@ fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig) {
         "Auto-parse new logs (fast summary)",
         &mut next.auto_parse_new_logs,
     );
+    changed |= ui.checkbox(
+        "Background-parse unparsed logs when idle",
+        &mut next.auto_parse_backlog,
+    );
     changed |= ui.checkbox("Auto-generate offline HTML", &mut next.auto_generate_html);
+    changed |= ui.checkbox(
+        "Open link automatically after generating or uploading",
+        &mut next.open_after_generate,
+    );
 
     ui.text_disabled("Auto-parse categories:");
     let cats = &mut next.auto_parse_categories;
@@ -356,6 +368,16 @@ fn render_limits_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut O
         .build()
     {
         draft.max_auto_parse_mb = draft.max_auto_parse_mb.max(0);
+        draft.dirty = true;
+    }
+    if ui
+        .input_int(
+            "Max backlog logs per scan (0 = unlimited)",
+            &mut draft.max_backlog_parse_count,
+        )
+        .build()
+    {
+        draft.max_backlog_parse_count = draft.max_backlog_parse_count.max(0);
         draft.dirty = true;
     }
     if ui

@@ -9,15 +9,16 @@ use nexus::imgui::{
 };
 
 use crate::format::{
-    format_banner_outcome, format_duration_long, format_full_time, format_mode_tag,
+    format_banner_outcome, format_duration_long, format_full_time, format_local_file_url,
     format_u64_thousands,
 };
 use crate::state::{EngineCommand, JobPriority, UiSnapshot, send_command};
 use crate::textures::profession_texture;
 use crate::ui::widgets::{
-    COLOR_ACCENT, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WARN, COLOR_WIPE, accent_button,
-    danger_button, disabled_button_with_tooltip, icon_button_dock, icon_button_trash,
-    icon_button_undock, render_busy_pill, render_spinner, trash_button_width,
+    ActionButtonClick, ActionButtonState, COLOR_ACCENT, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE,
+    accent_button, align_right_on_same_line, danger_button, disabled_button_with_tooltip,
+    icon_button_dock, icon_button_trash, icon_button_undock, render_busy_pill, render_spinner,
+    status_action_button, trash_button_width,
 };
 
 const DPS_COL_SUB: usize = 0;
@@ -41,6 +42,7 @@ pub struct SummaryUiState {
     dps_sort_col: usize,
     dps_sort_asc: bool,
     copied_until: Option<Instant>,
+    html_copied_until: Option<Instant>,
     shell_error: Option<String>,
 }
 
@@ -51,6 +53,7 @@ impl Default for SummaryUiState {
             dps_sort_col: DPS_COL_TARGET,
             dps_sort_asc: false,
             copied_until: None,
+            html_copied_until: None,
             shell_error: None,
         }
     }
@@ -64,6 +67,7 @@ pub fn render_summary(
 ) -> SummaryAction {
     if state.confirming_delete_key.as_ref() != snap.active_key.as_ref() {
         state.confirming_delete_key = None;
+        state.html_copied_until = None;
     }
 
     let selected_entry = snap
@@ -90,6 +94,71 @@ pub fn render_summary(
     action
 }
 
+fn render_local_html_action(
+    ui: &Ui<'_>,
+    state: &mut SummaryUiState,
+    snap: &UiSnapshot,
+    selected_entry: Option<&ArchiveEntry>,
+    ei_ready: bool,
+) {
+    let Some(entry) = selected_entry else {
+        let _ = status_action_button(
+            ui,
+            "##act_local_html",
+            "Local HTML",
+            ActionButtonState::Disabled,
+            "Select a combat log first",
+        );
+        return;
+    };
+
+    let html_busy = snap.html_generating && snap.html_generating_key.as_ref() == Some(&entry.key);
+    let cached_html = snap.html_cached_paths.get(&entry.key);
+    let copied_recently = state
+        .html_copied_until
+        .is_some_and(|until| Instant::now() < until);
+
+    let (btn_state, tooltip) = if html_busy {
+        (ActionButtonState::Busy, "Generating HTML...")
+    } else if cached_html.is_some() {
+        let tip = if copied_recently {
+            "Copied local link to clipboard!"
+        } else {
+            "Left-Click to open in browser\nRight-Click to copy local link"
+        };
+        (ActionButtonState::Ready, tip)
+    } else if ei_ready {
+        let tip = if snap.config.open_after_generate {
+            "Click to generate HTML locally and open in browser"
+        } else {
+            "Click to generate HTML locally"
+        };
+        (ActionButtonState::Idle, tip)
+    } else {
+        (
+            ActionButtonState::Disabled,
+            "Install GW2EICLI to generate local HTML",
+        )
+    };
+
+    match status_action_button(ui, "##act_local_html", "Local HTML", btn_state, tooltip) {
+        ActionButtonClick::Left => {
+            let open_after = cached_html.is_some() || snap.config.open_after_generate;
+            send_command(EngineCommand::GenerateHtml {
+                key: entry.key.clone(),
+                open_after,
+            });
+        }
+        ActionButtonClick::Right => {
+            if let Some(path) = cached_html {
+                ui.set_clipboard_text(format_local_file_url(path));
+                state.html_copied_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+        ActionButtonClick::None => {}
+    }
+}
+
 fn render_top_toolbar(
     ui: &Ui<'_>,
     state: &mut SummaryUiState,
@@ -99,34 +168,25 @@ fn render_top_toolbar(
 ) -> SummaryAction {
     let ei_ready = matches!(snap.ei_status, Some(EiRuntimeStatus::Ready { .. }));
 
-    // Left group: Local HTML | dps.report | wingman
-    if let Some(entry) = selected_entry {
-        let html_busy =
-            snap.html_generating && snap.html_generating_key.as_ref() == Some(&entry.key);
-        if html_busy {
-            render_busy_pill(ui, "##html_busy", "Generating HTML...");
-        } else if ei_ready {
-            if ui.button("Local HTML") {
-                send_command(EngineCommand::GenerateHtml {
-                    key: entry.key.clone(),
-                    open_after: true,
-                });
-            }
-        } else {
-            disabled_button_with_tooltip(
-                ui,
-                "Local HTML",
-                "Install GW2EICLI to generate local HTML",
-            );
-        }
-    } else {
-        disabled_button_with_tooltip(ui, "Local HTML", "Select a combat log first");
-    }
+    // Left group: Option C zero-shift status buttons (Local HTML | dps.report | wingman)
+    render_local_html_action(ui, state, snap, selected_entry, ei_ready);
 
     ui.same_line_with_spacing(0.0, 5.0);
-    disabled_button_with_tooltip(ui, "dps.report", "dps.report upload coming soon");
+    let _ = status_action_button(
+        ui,
+        "##act_dps_report",
+        "dps.report",
+        ActionButtonState::Disabled,
+        "dps.report upload coming soon",
+    );
     ui.same_line_with_spacing(0.0, 5.0);
-    disabled_button_with_tooltip(ui, "wingman", "Wingman upload coming soon");
+    let _ = status_action_button(
+        ui,
+        "##act_wingman",
+        "wingman",
+        ActionButtonState::Disabled,
+        "Wingman upload coming soon",
+    );
 
     // Right group: inline Delete confirmation + Dock/Undock button
     let dock_w = ui.frame_height();
@@ -153,9 +213,7 @@ fn render_top_toolbar(
     } else {
         dock_w
     };
-    let avail = ui.content_region_avail()[0];
-    let gap = (avail - right_group_w).max(6.0);
-    ui.same_line_with_spacing(0.0, gap);
+    align_right_on_same_line(ui, right_group_w, 6.0);
 
     if let Some(entry) = selected_entry {
         if confirming {
@@ -199,9 +257,6 @@ fn render_top_toolbar(
 
 fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot) {
     let report = snap.active_report.as_deref();
-    let mode_tag = report
-        .and_then(|r| format_mode_tag(r.encounter.mode))
-        .or_else(|| entry.outcome.as_ref().and_then(|o| format_mode_tag(o.mode)));
     let boss_name = report.map_or(entry.boss_name.as_str(), |r| r.encounter.name.as_str());
     let full_time = format_full_time(
         entry.timestamp,
@@ -209,10 +264,6 @@ fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot)
     );
 
     ui.text(boss_name);
-    if let Some(tag) = mode_tag {
-        ui.same_line_with_spacing(0.0, 5.0);
-        ui.text_colored(COLOR_WARN, format!("[{tag}]"));
-    }
     ui.same_line_with_spacing(0.0, 8.0);
     ui.text_colored(COLOR_TEXT_MUTED, &full_time);
 
@@ -249,12 +300,7 @@ fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot)
     };
 
     let right_w = ui.calc_text_size(&outcome_text)[0] + 10.0 + ui.calc_text_size(&dur_text)[0];
-    let avail = ui.content_region_avail()[0];
-    if avail > right_w + 8.0 {
-        ui.same_line_with_spacing(0.0, avail - right_w);
-    } else {
-        ui.same_line_with_spacing(0.0, 10.0);
-    }
+    align_right_on_same_line(ui, right_w, 8.0);
 
     ui.text_colored(outcome_color, &outcome_text);
     ui.same_line_with_spacing(0.0, 10.0);
