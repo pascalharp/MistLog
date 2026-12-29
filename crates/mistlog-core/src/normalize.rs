@@ -185,30 +185,64 @@ fn find_primary_target_index(log: &JsonLog, phase0_targets: Option<&Vec<usize>>)
     log.targets.iter().position(|t| !t.is_fake)
 }
 
+fn is_real_boss_target(target: &JsonNpc) -> bool {
+    !target.is_fake && target.total_health > 0
+}
+
+fn best_real_target_for_phase<'a>(log: &'a JsonLog, phase: &JsonPhase) -> Option<&'a JsonNpc> {
+    let main_candidates: Vec<usize> = phase
+        .target_priorities
+        .iter()
+        .filter(|(_, priority)| priority.eq_ignore_ascii_case("MAIN"))
+        .map(|(&idx, _)| idx)
+        .collect();
+    let pool: &[usize] = if main_candidates.is_empty() {
+        &phase.targets
+    } else {
+        &main_candidates
+    };
+
+    pool.iter()
+        .copied()
+        .filter_map(|idx| {
+            let target = log.targets.get(idx)?;
+            if !is_real_boss_target(target) {
+                return None;
+            }
+            Some((target.last_aware, idx, target))
+        })
+        .max_by_key(|(last_aware, idx, _)| (*last_aware, *idx))
+        .map(|(_, _, target)| target)
+}
+
 fn find_wipe_target<'a>(
     log: &'a JsonLog,
     primary_target: Option<&'a JsonNpc>,
 ) -> Option<&'a JsonNpc> {
-    if let Some(phase0) = log.phases.first() {
-        let best = phase0
-            .target_priorities
-            .iter()
-            .filter(|(_, priority)| priority.eq_ignore_ascii_case("MAIN"))
-            .filter_map(|(&idx, _)| {
-                let target = log.targets.get(idx)?;
-                if target.is_fake || target.first_aware < 0 || target.last_aware <= 0 {
-                    return None;
-                }
-                Some((target.last_aware, idx, target))
-            })
-            .max_by_key(|(last_aware, idx, _)| (*last_aware, *idx))
-            .map(|(_, _, target)| target);
-        if best.is_some() {
-            return best;
-        }
+    // Prefer the latest active non-breakbar sub-phase's real boss target so multi-boss fights
+    // like Harvest Temple CM report the dragon fought at wipe time rather than an unspawned
+    // placeholder (`totalHealth == -1`) or an earlier defeated phase boss.
+    let subphase_target = log
+        .phases
+        .iter()
+        .skip(1)
+        .filter(|p| !p.breakbar_phase && p.start < log.duration_ms.max(1))
+        .filter_map(|p| best_real_target_for_phase(log, p).map(|t| (p.end, p.start, t)))
+        .max_by_key(|(end, start, _)| (*end, *start))
+        .map(|(_, _, target)| target);
+    if subphase_target.is_some() {
+        return subphase_target;
+    }
+
+    if let Some(phase0) = log.phases.first()
+        && let Some(target) = best_real_target_for_phase(log, phase0)
+    {
+        return Some(target);
     }
 
     primary_target
+        .filter(|t| is_real_boss_target(t))
+        .or(primary_target)
 }
 
 fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> EncounterMeta {
@@ -842,8 +876,8 @@ mod tests {
                     "targetPriorities": { "0": "MAIN", "1": "MAIN" }
                 }],
                 "targets": [
-                    { "name": "The JormagVoid", "healthPercentBurned": 99.89, "firstAware": 0, "lastAware": 60000 },
-                    { "name": "The MordremothVoid", "healthPercentBurned": 55.8, "firstAware": 65000, "lastAware": 179000 }
+                    { "name": "The JormagVoid", "totalHealth": 16807500, "healthPercentBurned": 99.89, "firstAware": 0, "lastAware": 60000 },
+                    { "name": "The MordremothVoid", "totalHealth": 16807500, "healthPercentBurned": 55.8, "firstAware": 65000, "lastAware": 179000 }
                 ]
             }"#,
         )
@@ -854,6 +888,51 @@ mod tests {
         assert!(
             (hp - 44.2).abs() < 0.05,
             "expected ~44.2% remaining on active target, got {hp}"
+        );
+    }
+
+    #[test]
+    fn wipe_hp_percent_ignores_unspawned_targets_and_uses_latest_non_breakbar_subphase() {
+        let raw: JsonLog = serde_json::from_str(
+            r#"{
+                "name": "Harvest Temple CM",
+                "isCM": true,
+                "success": false,
+                "durationMS": 179217,
+                "phases": [
+                    {
+                        "name": "Full Fight",
+                        "start": 0,
+                        "end": 179217,
+                        "targets": [0, 1, 2, 3, 4, 5],
+                        "targetPriorities": {
+                            "0": "MAIN", "1": "MAIN", "2": "MAIN",
+                            "3": "MAIN", "4": "MAIN", "5": "MAIN"
+                        }
+                    },
+                    { "name": "Purification 1", "start": 5004, "end": 35338, "targets": [6] },
+                    { "name": "Heart 1 Breakbar 1", "start": 30619, "end": 35617, "breakbarPhase": true, "targets": [6] },
+                    { "name": "Jormag", "start": 39523, "end": 112381, "targets": [0] },
+                    { "name": "Primordus", "start": 119433, "end": 178323, "targets": [1] }
+                ],
+                "targets": [
+                    { "name": "The JormagVoid", "totalHealth": 16807500, "healthPercentBurned": 99.89, "firstAware": 39000, "lastAware": 112381 },
+                    { "name": "The PrimordusVoid", "totalHealth": 16807500, "healthPercentBurned": 10.1, "firstAware": 119000, "lastAware": 178323 },
+                    { "name": "The KralkatorrikVoid", "totalHealth": -1, "healthPercentBurned": 0.0, "firstAware": 0, "lastAware": 179217 },
+                    { "name": "The MordremothVoid", "totalHealth": -1, "healthPercentBurned": 0.0, "firstAware": 0, "lastAware": 179217 },
+                    { "name": "The ZhaitanVoid", "totalHealth": -1, "healthPercentBurned": 0.0, "firstAware": 0, "lastAware": 179217 },
+                    { "name": "The SooWonVoid", "totalHealth": -1, "healthPercentBurned": 0.0, "firstAware": 0, "lastAware": 179217 },
+                    { "name": "Heart 1", "totalHealth": 1261920, "healthPercentBurned": 100.0, "firstAware": 5000, "lastAware": 35617 }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let report = normalize_json_log(&raw);
+        let hp = report.encounter.wipe_hp_percent.expect("wipe hp expected");
+        assert!(
+            (hp - 89.9).abs() < 0.05,
+            "expected ~89.9% remaining on Primordus, got {hp}"
         );
     }
 }

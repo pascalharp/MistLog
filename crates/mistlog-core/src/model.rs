@@ -7,7 +7,7 @@ use crate::constants::{
     COLOR_RANGER, COLOR_REVENANT, COLOR_THIEF, COLOR_UNKNOWN, COLOR_WARRIOR,
 };
 
-pub const CACHE_SCHEMA_VERSION: u32 = 4;
+pub const CACHE_SCHEMA_VERSION: u32 = 5;
 
 /// Typed Guild Wars 2 core profession or elite specialization (including *Visions of Eternity*).
 ///

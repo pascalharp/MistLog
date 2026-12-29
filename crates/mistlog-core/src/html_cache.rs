@@ -139,6 +139,16 @@ impl HtmlCache {
         self.index.entries.values().map(|e| e.size_bytes).sum()
     }
 
+    /// Returns a map of currently indexed HTML cache keys to their on-disk `.html` paths without
+    /// performing filesystem I/O.
+    pub fn cached_paths(&self) -> HashMap<CacheKey, PathBuf> {
+        self.index
+            .entries
+            .keys()
+            .map(|key| (key.clone(), self.entry_path(key)))
+            .collect()
+    }
+
     /// Returns the path to a cached HTML report for `key`, bumping its LRU sequence number.
     /// Prunes the index entry if the underlying `.html` file was deleted externally.
     ///
@@ -498,5 +508,33 @@ mod tests {
         assert!(reopened.get(&k1).unwrap().is_none());
         assert!(reopened.get(&k2).unwrap().is_some());
         assert!(reopened.get(&k3).unwrap().is_none());
+    }
+
+    #[test]
+    fn cached_paths_tracks_insert_remove_and_clear() {
+        let dir = tempdir().unwrap();
+        let mut cache = HtmlCache::open(dir.path(), 10).unwrap();
+        assert_eq!(cache.cached_paths().len(), 0);
+
+        let k1 = CacheKey::from_parts("p1", 1, 1);
+        let k2 = CacheKey::from_parts("p2", 1, 2);
+        let src1 = dir.path().join("p1.html");
+        let src2 = dir.path().join("p2.html");
+        fs::write(&src1, b"<html>1</html>").unwrap();
+        fs::write(&src2, b"<html>2</html>").unwrap();
+
+        let stored1 = cache.put_file(&k1, &src1).unwrap();
+        let stored2 = cache.put_file(&k2, &src2).unwrap();
+        let paths = cache.cached_paths();
+        assert_eq!(paths.get(&k1), Some(&stored1));
+        assert_eq!(paths.get(&k2), Some(&stored2));
+
+        cache.remove_many(&HashSet::from([k1])).unwrap();
+        let paths_after_remove = cache.cached_paths();
+        assert_eq!(paths_after_remove.len(), 1);
+        assert!(paths_after_remove.contains_key(&k2));
+
+        cache.clear().unwrap();
+        assert_eq!(cache.cached_paths().len(), 0);
     }
 }

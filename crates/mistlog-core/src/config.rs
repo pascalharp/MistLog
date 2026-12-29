@@ -70,7 +70,10 @@ pub struct AppConfig {
     pub max_auto_parse_mb: u64,
     pub auto_parse_new_logs: bool,
     pub auto_generate_html: bool,
+    pub open_after_generate: bool,
     pub parse_on_select: bool,
+    pub auto_parse_backlog: bool,
+    pub max_backlog_parse_count: usize,
     pub auto_parse_categories: AutoParseCategories,
     pub ei_memory_limit_mb: u64,
     pub cache_max_entries: usize,
@@ -92,7 +95,10 @@ impl fmt::Debug for AppConfig {
             .field("max_auto_parse_mb", &self.max_auto_parse_mb)
             .field("auto_parse_new_logs", &self.auto_parse_new_logs)
             .field("auto_generate_html", &self.auto_generate_html)
+            .field("open_after_generate", &self.open_after_generate)
             .field("parse_on_select", &self.parse_on_select)
+            .field("auto_parse_backlog", &self.auto_parse_backlog)
+            .field("max_backlog_parse_count", &self.max_backlog_parse_count)
             .field("auto_parse_categories", &self.auto_parse_categories)
             .field("ei_memory_limit_mb", &self.ei_memory_limit_mb)
             .field("cache_max_entries", &self.cache_max_entries)
@@ -115,7 +121,10 @@ impl Default for AppConfig {
             max_auto_parse_mb: 25,
             auto_parse_new_logs: true,
             auto_generate_html: false,
+            open_after_generate: true,
             parse_on_select: true,
+            auto_parse_backlog: true,
+            max_backlog_parse_count: 50,
             auto_parse_categories: AutoParseCategories::default(),
             ei_memory_limit_mb: DEFAULT_EI_MEMORY_LIMIT_MB,
             cache_max_entries: 200,
@@ -143,6 +152,18 @@ impl AppConfig {
     /// ```
     pub fn should_auto_parse(&self, category: EncounterCategory, size_bytes: u64) -> bool {
         if !self.auto_parse_new_logs || !self.auto_parse_categories.includes(category) {
+            return false;
+        }
+        if self.max_auto_parse_mb == 0 {
+            return true;
+        }
+        size_bytes <= self.max_auto_parse_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Returns `true` if an existing unparsed log of `category` and `size_bytes` is eligible for
+    /// idle background backfilling under the current settings.
+    pub fn eligible_for_backlog_parse(&self, category: EncounterCategory, size_bytes: u64) -> bool {
+        if !self.auto_parse_backlog || !self.auto_parse_categories.includes(category) {
             return false;
         }
         if self.max_auto_parse_mb == 0 {
@@ -204,7 +225,10 @@ mod tests {
         assert_eq!(cfg.max_auto_parse_mb, 25);
         assert!(cfg.auto_parse_new_logs);
         assert!(!cfg.auto_generate_html);
+        assert!(cfg.open_after_generate);
         assert!(cfg.parse_on_select);
+        assert!(cfg.auto_parse_backlog);
+        assert_eq!(cfg.max_backlog_parse_count, 50);
         assert!(cfg.auto_parse_categories.raids);
         assert!(cfg.auto_parse_categories.strikes);
         assert!(cfg.auto_parse_categories.fractals);
@@ -292,8 +316,30 @@ mod tests {
         assert_eq!(cfg.cache_max_mb, 200);
         assert!(cfg.auto_parse_new_logs);
         assert!(!cfg.auto_generate_html);
+        assert!(cfg.open_after_generate);
         assert!(cfg.parse_on_select);
+        assert!(cfg.auto_parse_backlog);
+        assert_eq!(cfg.max_backlog_parse_count, 50);
         assert!(!cfg.auto_parse_categories.wvw);
         assert!(cfg.auto_parse_categories.raids);
+    }
+
+    #[test]
+    fn eligible_for_backlog_parse_respects_toggle_categories_and_size_cap() {
+        let mut cfg = AppConfig {
+            auto_parse_new_logs: false,
+            ..AppConfig::default()
+        };
+        let one_mb = 1024 * 1024;
+        assert!(cfg.eligible_for_backlog_parse(EncounterCategory::Strike, 10 * one_mb));
+        assert!(!cfg.eligible_for_backlog_parse(EncounterCategory::Strike, 26 * one_mb));
+        assert!(!cfg.eligible_for_backlog_parse(EncounterCategory::WvW, one_mb));
+
+        cfg.auto_parse_backlog = false;
+        assert!(!cfg.eligible_for_backlog_parse(EncounterCategory::Strike, one_mb));
+
+        cfg.auto_parse_backlog = true;
+        cfg.max_auto_parse_mb = 0;
+        assert!(cfg.eligible_for_backlog_parse(EncounterCategory::Raid, 200 * one_mb));
     }
 }

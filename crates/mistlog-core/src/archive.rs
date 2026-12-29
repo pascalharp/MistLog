@@ -14,7 +14,7 @@ use crate::log_index::{
 };
 use crate::model::{CompactReport, EncounterMode};
 
-pub const ARCHIVE_SCHEMA_VERSION: u32 = 2;
+pub const ARCHIVE_SCHEMA_VERSION: u32 = 3;
 
 const SECONDS_PER_DAY: u64 = 86_400;
 const MAX_APPROX_DURATION_SECS: u64 = 14_400;
