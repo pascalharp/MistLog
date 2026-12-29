@@ -204,6 +204,8 @@ pub struct JsonNpc {
     pub name: Option<String>,
     pub is_fake: bool,
     pub enemy_player: Option<bool>,
+    pub first_aware: i64,
+    pub last_aware: i64,
     pub total_health: i64,
     pub final_health: i64,
     #[serde(deserialize_with = "de_lossy_f64")]

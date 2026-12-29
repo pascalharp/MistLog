@@ -14,9 +14,10 @@ use crate::log_index::{
 };
 use crate::model::{CompactReport, EncounterMode};
 
-pub const ARCHIVE_SCHEMA_VERSION: u32 = 1;
+pub const ARCHIVE_SCHEMA_VERSION: u32 = 2;
 
 const SECONDS_PER_DAY: u64 = 86_400;
+const MAX_APPROX_DURATION_SECS: u64 = 14_400;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CachedOutcome {
@@ -41,8 +42,33 @@ pub struct ArchiveEntry {
     pub species_id: Option<u16>,
     pub boss_name: String,
     pub category: EncounterCategory,
+    pub approx_duration_secs: Option<u32>,
     pub pinned: bool,
     pub outcome: Option<CachedOutcome>,
+}
+
+impl ArchiveEntry {
+    /// Returns `(duration_ms, is_exact_parsed)` preferring parsed EI duration and falling back to
+    /// approximate EVTC `CBTS_LOGSTART` duration.
+    pub fn display_duration_ms(&self) -> Option<(u64, bool)> {
+        if let Some(outcome) = &self.outcome {
+            return Some((outcome.duration_ms, true));
+        }
+        self.approx_duration_secs
+            .map(|secs| (u64::from(secs).saturating_mul(1000), false))
+    }
+}
+
+fn compute_approx_duration_secs(
+    modified_unix_secs: u64,
+    start_unix_secs: Option<u32>,
+) -> Option<u32> {
+    let start = u64::from(start_unix_secs?);
+    let diff = modified_unix_secs.checked_sub(start)?;
+    if diff == 0 || diff > MAX_APPROX_DURATION_SECS {
+        return None;
+    }
+    u32::try_from(diff).ok()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -393,6 +419,10 @@ impl ArchiveIndex {
             };
 
             let species_id = header.as_ref().map(|h| h.species_id);
+            let approx_duration_secs = compute_approx_duration_secs(
+                log.modified_unix_secs,
+                header.as_ref().and_then(|h| h.start_unix_secs),
+            );
             let (boss_name, category) =
                 resolve_encounter_display(None, species_id, log.boss_folder.as_deref());
 
@@ -409,6 +439,7 @@ impl ArchiveIndex {
                 species_id,
                 boss_name,
                 category,
+                approx_duration_secs,
                 pinned: false,
                 outcome: None,
             });
@@ -476,6 +507,10 @@ impl ArchiveIndex {
         };
 
         let species_id = header.as_ref().map(|h| h.species_id);
+        let approx_duration_secs = compute_approx_duration_secs(
+            log.modified_unix_secs,
+            header.as_ref().and_then(|h| h.start_unix_secs),
+        );
         let (boss_name, category) =
             resolve_encounter_display(None, species_id, log.boss_folder.as_deref());
 
@@ -492,6 +527,7 @@ impl ArchiveIndex {
             species_id,
             boss_name,
             category,
+            approx_duration_secs,
             pinned: preserved_pin,
             outcome: None,
         };
@@ -724,6 +760,64 @@ impl ArchiveIndex {
         }
 
         Ok(report)
+    }
+
+    /// Permanently deletes a single validated archive entry under `logs_dir` and purges any
+    /// associated report and HTML cache entries. Rejects pinned entries, symlinks, and paths
+    /// escaping `logs_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if `logs_dir` cannot be canonicalized or if persisting
+    /// the updated archive index fails.
+    pub fn delete_single_entry(
+        &mut self,
+        logs_dir: &Path,
+        key: &CacheKey,
+        report_cache: Option<&mut ReportCache>,
+        html_cache: Option<&mut HtmlCache>,
+    ) -> Result<CleanupReport> {
+        let Some(entry) = self.get(key).cloned() else {
+            return Ok(CleanupReport::default());
+        };
+
+        let canonical_root =
+            fs::canonicalize(logs_dir).map_err(|err| MistLogError::io_path(logs_dir, err))?;
+
+        if entry.pinned {
+            return Ok(CleanupReport {
+                failed: vec![CleanupFailure {
+                    path: entry.path,
+                    reason: "entry is pinned".to_owned(),
+                }],
+                ..CleanupReport::default()
+            });
+        }
+
+        if let Err(reason) = validate_cleanup_target(&canonical_root, &entry.path) {
+            return Ok(CleanupReport {
+                failed: vec![CleanupFailure {
+                    path: entry.path,
+                    reason,
+                }],
+                ..CleanupReport::default()
+            });
+        }
+
+        let plan = CleanupPlan {
+            logs_root: canonical_root,
+            targets: vec![CleanupTarget {
+                key: entry.key,
+                path: entry.path,
+                size_bytes: entry.size_bytes,
+                boss_name: entry.boss_name,
+            }],
+            total_bytes: entry.size_bytes,
+            skipped_pinned_count: 0,
+            skipped_outside_root_count: 0,
+        };
+
+        self.execute_cleanup(&plan, report_cache, html_cache)
     }
 }
 
@@ -1048,6 +1142,7 @@ mod tests {
             species_id: Some(15438),
             boss_name: "Vale Guardian".to_owned(),
             category: EncounterCategory::Raid,
+            approx_duration_secs: None,
             pinned: false,
             outcome: None,
         });
@@ -1102,6 +1197,7 @@ mod tests {
             species_id: None,
             boss_name: "Link".to_owned(),
             category: EncounterCategory::Other,
+            approx_duration_secs: None,
             pinned: false,
             outcome: None,
         });
@@ -1131,6 +1227,7 @@ mod tests {
             species_id: Some(25989),
             boss_name: "Temple of Febe".to_owned(),
             category: EncounterCategory::Strike,
+            approx_duration_secs: None,
             pinned: true,
             outcome: None,
         };
@@ -1272,5 +1369,121 @@ mod tests {
         assert_eq!(index.entries()[0].path, newer);
         assert_eq!(index.entries()[1].path, older);
         assert!(index.entries()[1].pinned);
+    }
+
+    #[test]
+    fn approx_duration_respects_bounds_and_parsed_outcome_wins() {
+        assert_eq!(compute_approx_duration_secs(1_179, Some(1_000)), Some(179));
+        assert_eq!(compute_approx_duration_secs(1_000, Some(1_000)), None);
+        assert_eq!(compute_approx_duration_secs(999, Some(1_000)), None);
+        assert_eq!(
+            compute_approx_duration_secs(1_000 + MAX_APPROX_DURATION_SECS, Some(1_000)),
+            Some(14_400)
+        );
+        assert_eq!(
+            compute_approx_duration_secs(1_000 + MAX_APPROX_DURATION_SECS + 1, Some(1_000)),
+            None
+        );
+
+        let mut entry = ArchiveEntry {
+            key: CacheKey::from_parts("dur", 128, 1_179),
+            path: PathBuf::from("cbtlogs/HT/20261202-230138.zevtc"),
+            boss_folder: None,
+            timestamp: None,
+            modified_unix_secs: 1_179,
+            size_bytes: 128,
+            format: LogFormat::Zevtc,
+            evtc_date: None,
+            revision: None,
+            species_id: Some(43488),
+            boss_name: "Harvest Temple".to_owned(),
+            category: EncounterCategory::Strike,
+            approx_duration_secs: Some(179),
+            pinned: false,
+            outcome: None,
+        };
+        assert_eq!(entry.display_duration_ms(), Some((179_000, false)));
+
+        entry.outcome = Some(CachedOutcome {
+            encounter_name: "Harvest Temple".to_owned(),
+            mode: EncounterMode::Challenge,
+            success: false,
+            duration_ms: 179_234,
+            wipe_hp_percent: Some(44.2),
+        });
+        assert_eq!(entry.display_duration_ms(), Some((179_234, true)));
+    }
+
+    #[test]
+    fn delete_single_entry_deletes_unpinned_purges_caches_and_rejects_pinned() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let index_path = dir.path().join("archive_index.bin");
+        let cache_dir = dir.path().join("cache");
+
+        let keep_path = logs_dir.join("VG").join("20261201-200000.zevtc");
+        let del_path = logs_dir.join("VG").join("20261202-200000.zevtc");
+        write_zevtc(&keep_path, 15438, 128);
+        write_zevtc(&del_path, 15438, 256);
+
+        let mut index = ArchiveIndex::open(index_path.clone()).unwrap();
+        index.rescan(&logs_dir).unwrap();
+        let scanned = scan_logs_dir(&logs_dir).unwrap();
+        let del_log = scanned.iter().find(|e| e.path == del_path).unwrap().clone();
+        let keep_log = scanned
+            .iter()
+            .find(|e| e.path == keep_path)
+            .unwrap()
+            .clone();
+        let del_key = CacheKey::from_log_entry(&del_log);
+        let keep_key = CacheKey::from_log_entry(&keep_log);
+
+        assert!(index.set_pinned(&keep_key, true));
+
+        let mut report_cache = ReportCache::open(cache_dir.clone(), 10, 10).unwrap();
+        report_cache
+            .put(
+                &del_key,
+                &del_log,
+                &sample_report("Vale Guardian", true, None),
+            )
+            .unwrap();
+        let mut html_cache = HtmlCache::open(&cache_dir, 50).unwrap();
+        let fake_html = dir.path().join("fake.html");
+        fs::write(&fake_html, b"<html></html>").unwrap();
+        html_cache.put_file(&del_key, &fake_html).unwrap();
+
+        let pinned_res = index
+            .delete_single_entry(
+                &logs_dir,
+                &keep_key,
+                Some(&mut report_cache),
+                Some(&mut html_cache),
+            )
+            .unwrap();
+        assert_eq!(pinned_res.deleted_count, 0);
+        assert_eq!(pinned_res.failed.len(), 1);
+        assert!(keep_path.exists());
+
+        let del_res = index
+            .delete_single_entry(
+                &logs_dir,
+                &del_key,
+                Some(&mut report_cache),
+                Some(&mut html_cache),
+            )
+            .unwrap();
+        assert_eq!(del_res.deleted_count, 1);
+        assert_eq!(del_res.cache_entries_removed, 1);
+        assert_eq!(del_res.html_entries_removed, 1);
+        assert_eq!(del_res.failed, [] as [CleanupFailure; 0]);
+        assert!(!del_path.exists());
+        assert!(keep_path.exists());
+        assert_eq!(report_cache.list_entries().len(), 0);
+        assert!(html_cache.is_empty());
+
+        let reloaded = ArchiveIndex::open(index_path).unwrap();
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].key, keep_key);
     }
 }

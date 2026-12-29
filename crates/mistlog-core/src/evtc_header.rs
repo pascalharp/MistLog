@@ -11,6 +11,13 @@ use crate::log_index::LogFormat;
 
 const EVTC_HEADER_LEN: usize = 16;
 const EVTC_MAGIC: &[u8; 4] = b"EVTC";
+const EVTC_AGENT_BYTES: u64 = 96;
+const EVTC_SKILL_BYTES: u64 = 68;
+const EVTC_EVENT_BYTES: usize = 64;
+const EVTC_MAX_TABLE_COUNT: u32 = 20_000;
+const EVTC_MAX_INITIAL_EVENTS: usize = 32;
+const EVTC_ARCDPS_SRC_AGENT: u64 = 0x0063_7261;
+const CBTS_LOGSTART: u8 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EncounterCategory {
@@ -43,6 +50,7 @@ pub struct EvtcHeader {
     pub evtc_date: String,
     pub revision: u8,
     pub species_id: u16,
+    pub start_unix_secs: Option<u32>,
 }
 
 /// Parses a raw 16-byte `ArcDPS` EVTC header (`EVTCYYYYMMDD`, revision byte, little-endian
@@ -65,27 +73,88 @@ pub fn parse_evtc_header_bytes(bytes: &[u8; EVTC_HEADER_LEN]) -> Option<EvtcHead
         evtc_date,
         revision,
         species_id,
+        start_unix_secs: None,
     })
 }
 
-/// Reads only the first 16 bytes of an `.evtc`, `.zevtc`, or `.evtc.zip` file.
+fn skip_exact_bytes<R: Read>(reader: &mut R, mut remaining: u64) -> std::io::Result<()> {
+    let mut scratch = [0u8; 4096];
+    while remaining > 0 {
+        let chunk = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
+        reader.read_exact(&mut scratch[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+fn try_read_logstart_unix_secs<R: Read>(reader: &mut R, revision: u8) -> Option<u32> {
+    let mut count_buf = [0u8; 4];
+
+    reader.read_exact(&mut count_buf).ok()?;
+    let agent_count = u32::from_le_bytes(count_buf);
+    if agent_count > EVTC_MAX_TABLE_COUNT {
+        return None;
+    }
+    let agent_bytes = u64::from(agent_count).checked_mul(EVTC_AGENT_BYTES)?;
+    skip_exact_bytes(reader, agent_bytes).ok()?;
+
+    reader.read_exact(&mut count_buf).ok()?;
+    let skill_count = u32::from_le_bytes(count_buf);
+    if skill_count > EVTC_MAX_TABLE_COUNT {
+        return None;
+    }
+    let skill_bytes = u64::from(skill_count).checked_mul(EVTC_SKILL_BYTES)?;
+    skip_exact_bytes(reader, skill_bytes).ok()?;
+
+    let mut ev = [0u8; EVTC_EVENT_BYTES];
+    let statechange_offset = if revision >= 1 { 56 } else { 59 };
+    for _ in 0..EVTC_MAX_INITIAL_EVENTS {
+        if reader.read_exact(&mut ev).is_err() {
+            return None;
+        }
+        let src_agent =
+            u64::from_le_bytes([ev[8], ev[9], ev[10], ev[11], ev[12], ev[13], ev[14], ev[15]]);
+        if ev[statechange_offset] == CBTS_LOGSTART && src_agent == EVTC_ARCDPS_SRC_AGENT {
+            let server_ts = u32::from_le_bytes([ev[24], ev[25], ev[26], ev[27]]);
+            let local_ts = u32::from_le_bytes([ev[28], ev[29], ev[30], ev[31]]);
+            let ts = if server_ts > 0 { server_ts } else { local_ts };
+            return (ts > 0).then_some(ts);
+        }
+    }
+    None
+}
+
+fn read_evtc_header_and_start<R: Read>(mut reader: R) -> std::io::Result<Option<EvtcHeader>> {
+    let mut buf = [0u8; EVTC_HEADER_LEN];
+    match reader.read_exact(&mut buf) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+
+    let Some(mut header) = parse_evtc_header_bytes(&buf) else {
+        return Ok(None);
+    };
+    header.start_unix_secs = try_read_logstart_unix_secs(&mut reader, header.revision);
+    Ok(Some(header))
+}
+
+/// Reads the 16-byte header and best-effort `CBTS_LOGSTART` timestamp of an `.evtc`, `.zevtc`,
+/// or `.evtc.zip` file without decompressing the combat event body.
 ///
 /// Corrupt, truncated, or non-EVTC files return `Ok(None)` so directory indexing never aborts on
 /// a single broken log.
 ///
 /// # Errors
 ///
-/// Returns [`MistLogError::IoPath`] if opening the file fails at the OS level.
+/// Returns [`MistLogError::IoPath`] if opening or reading the file fails at the OS level.
 pub fn read_evtc_header(path: &Path, format: LogFormat) -> Result<Option<EvtcHeader>> {
-    let mut file = File::open(path).map_err(|err| MistLogError::io_path(path, err))?;
-    let mut buf = [0u8; EVTC_HEADER_LEN];
+    let file = File::open(path).map_err(|err| MistLogError::io_path(path, err))?;
 
     match format {
-        LogFormat::Evtc => match file.read_exact(&mut buf) {
-            Ok(()) => Ok(parse_evtc_header_bytes(&buf)),
-            Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(None),
-            Err(err) => Err(MistLogError::io_path(path, err)),
-        },
+        LogFormat::Evtc => {
+            read_evtc_header_and_start(file).map_err(|err| MistLogError::io_path(path, err))
+        }
         LogFormat::Zevtc | LogFormat::EvtcZip => {
             let Ok(mut archive) = ZipArchive::new(file) else {
                 return Ok(None);
@@ -93,13 +162,10 @@ pub fn read_evtc_header(path: &Path, format: LogFormat) -> Result<Option<EvtcHea
             if archive.is_empty() {
                 return Ok(None);
             }
-            let Ok(mut entry) = archive.by_index(0) else {
+            let Ok(entry) = archive.by_index(0) else {
                 return Ok(None);
             };
-            if entry.read_exact(&mut buf).is_err() {
-                return Ok(None);
-            }
-            Ok(parse_evtc_header_bytes(&buf))
+            Ok(read_evtc_header_and_start(entry).ok().flatten())
         }
     }
 }
@@ -268,6 +334,33 @@ mod tests {
         buf
     }
 
+    fn make_synthetic_evtc(
+        date: [u8; 8],
+        revision: u8,
+        species_id: u16,
+        agent_count: u32,
+        skill_count: u32,
+        server_ts: u32,
+        local_ts: u32,
+    ) -> Vec<u8> {
+        let mut out = make_header(date, revision, species_id).to_vec();
+        out.extend_from_slice(&agent_count.to_le_bytes());
+        out.resize(out.len() + (agent_count as usize) * 96, 0x11);
+        out.extend_from_slice(&skill_count.to_le_bytes());
+        out.resize(out.len() + (skill_count as usize) * 68, 0x22);
+
+        // One non-logstart filler event followed by CBTS_LOGSTART.
+        out.extend_from_slice(&[0u8; EVTC_EVENT_BYTES]);
+        let mut ev = [0u8; EVTC_EVENT_BYTES];
+        ev[8..16].copy_from_slice(&EVTC_ARCDPS_SRC_AGENT.to_le_bytes());
+        ev[24..28].copy_from_slice(&server_ts.to_le_bytes());
+        ev[28..32].copy_from_slice(&local_ts.to_le_bytes());
+        let sc_offset = if revision >= 1 { 56 } else { 59 };
+        ev[sc_offset] = CBTS_LOGSTART;
+        out.extend_from_slice(&ev);
+        out
+    }
+
     #[test]
     fn parses_valid_16_byte_evtc_header_and_rejects_invalid() {
         let hdr = make_header(*b"20261225", 1, 43488);
@@ -277,6 +370,7 @@ mod tests {
                 evtc_date: "20261225".to_owned(),
                 revision: 1,
                 species_id: 43488,
+                start_unix_secs: None,
             })
         );
 
@@ -287,6 +381,7 @@ mod tests {
                 evtc_date: "20250102".to_owned(),
                 revision: 0,
                 species_id: 1,
+                start_unix_secs: None,
             })
         );
 
@@ -313,6 +408,7 @@ mod tests {
                 evtc_date: "20260301".to_owned(),
                 revision: 1,
                 species_id: 15438,
+                start_unix_secs: None,
             })
         );
 
@@ -334,6 +430,81 @@ mod tests {
                 evtc_date: "20260410".to_owned(),
                 revision: 1,
                 species_id: 43488,
+                start_unix_secs: None,
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_cbts_logstart_timestamp_for_rev1_rev0_and_zevtc() {
+        let dir = tempdir().unwrap();
+
+        let rev1_path = dir.path().join("rev1.evtc");
+        fs::write(
+            &rev1_path,
+            make_synthetic_evtc(*b"20261202", 1, 43488, 3, 5, 1_796_252_319, 1_796_252_320),
+        )
+        .unwrap();
+        assert_eq!(
+            read_evtc_header(&rev1_path, LogFormat::Evtc)
+                .unwrap()
+                .unwrap()
+                .start_unix_secs,
+            Some(1_796_252_319)
+        );
+
+        let rev0_path = dir.path().join("rev0.evtc");
+        fs::write(
+            &rev0_path,
+            make_synthetic_evtc(*b"20261202", 0, 15438, 2, 4, 0, 1_796_250_000),
+        )
+        .unwrap();
+        assert_eq!(
+            read_evtc_header(&rev0_path, LogFormat::Evtc)
+                .unwrap()
+                .unwrap()
+                .start_unix_secs,
+            Some(1_796_250_000)
+        );
+
+        let zevtc_path = dir.path().join("rev1.zevtc");
+        let file = File::create(&zevtc_path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .start_file("rev1.evtc", SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(&make_synthetic_evtc(
+                *b"20261202",
+                1,
+                43488,
+                10,
+                12,
+                1_796_255_000,
+                1_796_255_001,
+            ))
+            .unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            read_evtc_header(&zevtc_path, LogFormat::Zevtc)
+                .unwrap()
+                .unwrap()
+                .start_unix_secs,
+            Some(1_796_255_000)
+        );
+
+        // Corrupt oversized agent_count must safely fall back to None without failing header read.
+        let huge_path = dir.path().join("huge.evtc");
+        let mut huge = make_header(*b"20261202", 1, 15438).to_vec();
+        huge.extend_from_slice(&(EVTC_MAX_TABLE_COUNT + 1).to_le_bytes());
+        fs::write(&huge_path, huge).unwrap();
+        assert_eq!(
+            read_evtc_header(&huge_path, LogFormat::Evtc).unwrap(),
+            Some(EvtcHeader {
+                evtc_date: "20261202".to_owned(),
+                revision: 1,
+                species_id: 15438,
+                start_unix_secs: None,
             })
         );
     }

@@ -185,6 +185,32 @@ fn find_primary_target_index(log: &JsonLog, phase0_targets: Option<&Vec<usize>>)
     log.targets.iter().position(|t| !t.is_fake)
 }
 
+fn find_wipe_target<'a>(
+    log: &'a JsonLog,
+    primary_target: Option<&'a JsonNpc>,
+) -> Option<&'a JsonNpc> {
+    if let Some(phase0) = log.phases.first() {
+        let best = phase0
+            .target_priorities
+            .iter()
+            .filter(|(_, priority)| priority.eq_ignore_ascii_case("MAIN"))
+            .filter_map(|(&idx, _)| {
+                let target = log.targets.get(idx)?;
+                if target.is_fake || target.first_aware < 0 || target.last_aware <= 0 {
+                    return None;
+                }
+                Some((target.last_aware, idx, target))
+            })
+            .max_by_key(|(last_aware, idx, _)| (*last_aware, *idx))
+            .map(|(_, _, target)| target);
+        if best.is_some() {
+            return best;
+        }
+    }
+
+    primary_target
+}
+
 fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> EncounterMeta {
     let name = log
         .name
@@ -211,7 +237,7 @@ fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> Enco
     let wipe_hp_percent = if log.success {
         None
     } else {
-        primary_target
+        find_wipe_target(log, primary_target)
             .map(|t| f64_to_f32_finite((100.0 - t.health_percent_burned).clamp(0.0, 100.0)))
     };
 
@@ -798,5 +824,36 @@ mod tests {
         assert_eq!(report.phases[0].players[0].resurrect_time_ms, 0);
         assert_eq!(report.phases[0].players[1].resurrects, 0);
         assert_eq!(report.phases[0].players[1].resurrect_time_ms, 3_456);
+    }
+
+    #[test]
+    fn wipe_hp_percent_picks_latest_active_main_target_on_multi_target_fights() {
+        let raw: JsonLog = serde_json::from_str(
+            r#"{
+                "name": "Harvest Temple",
+                "isCM": true,
+                "success": false,
+                "durationMS": 179000,
+                "phases": [{
+                    "name": "Full Fight",
+                    "start": 0,
+                    "end": 179000,
+                    "targets": [0, 1],
+                    "targetPriorities": { "0": "MAIN", "1": "MAIN" }
+                }],
+                "targets": [
+                    { "name": "The JormagVoid", "healthPercentBurned": 99.89, "firstAware": 0, "lastAware": 60000 },
+                    { "name": "The MordremothVoid", "healthPercentBurned": 55.8, "firstAware": 65000, "lastAware": 179000 }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let report = normalize_json_log(&raw);
+        let hp = report.encounter.wipe_hp_percent.expect("wipe hp expected");
+        assert!(
+            (hp - 44.2).abs() < 0.05,
+            "expected ~44.2% remaining on active target, got {hp}"
+        );
     }
 }

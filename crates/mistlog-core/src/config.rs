@@ -70,6 +70,7 @@ pub struct AppConfig {
     pub max_auto_parse_mb: u64,
     pub auto_parse_new_logs: bool,
     pub auto_generate_html: bool,
+    pub parse_on_select: bool,
     pub auto_parse_categories: AutoParseCategories,
     pub ei_memory_limit_mb: u64,
     pub cache_max_entries: usize,
@@ -91,6 +92,7 @@ impl fmt::Debug for AppConfig {
             .field("max_auto_parse_mb", &self.max_auto_parse_mb)
             .field("auto_parse_new_logs", &self.auto_parse_new_logs)
             .field("auto_generate_html", &self.auto_generate_html)
+            .field("parse_on_select", &self.parse_on_select)
             .field("auto_parse_categories", &self.auto_parse_categories)
             .field("ei_memory_limit_mb", &self.ei_memory_limit_mb)
             .field("cache_max_entries", &self.cache_max_entries)
@@ -113,6 +115,7 @@ impl Default for AppConfig {
             max_auto_parse_mb: 25,
             auto_parse_new_logs: true,
             auto_generate_html: false,
+            parse_on_select: true,
             auto_parse_categories: AutoParseCategories::default(),
             ei_memory_limit_mb: DEFAULT_EI_MEMORY_LIMIT_MB,
             cache_max_entries: 200,
@@ -201,6 +204,7 @@ mod tests {
         assert_eq!(cfg.max_auto_parse_mb, 25);
         assert!(cfg.auto_parse_new_logs);
         assert!(!cfg.auto_generate_html);
+        assert!(cfg.parse_on_select);
         assert!(cfg.auto_parse_categories.raids);
         assert!(cfg.auto_parse_categories.strikes);
         assert!(cfg.auto_parse_categories.fractals);
@@ -288,6 +292,7 @@ mod tests {
         assert_eq!(cfg.cache_max_mb, 200);
         assert!(cfg.auto_parse_new_logs);
         assert!(!cfg.auto_generate_html);
+        assert!(cfg.parse_on_select);
         assert!(!cfg.auto_parse_categories.wvw);
         assert!(cfg.auto_parse_categories.raids);
     }
