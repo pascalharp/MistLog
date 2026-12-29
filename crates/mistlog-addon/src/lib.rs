@@ -1,3 +1,4 @@
+mod format;
 mod logging;
 mod textures;
 
@@ -31,7 +32,7 @@ mod addon {
 
     extern "C-unwind" fn on_toggle_keybind(_identifier: *const c_char, is_release: bool) {
         if !is_release {
-            state::toggle_inspector();
+            state::toggle_main();
         }
     }
 
@@ -83,11 +84,20 @@ mod addon {
                 QUICK_ACCESS_MENU_ID,
                 Some(QUICK_ACCESS_ID),
                 render!(|ui| {
-                    if MenuItem::new("Toggle Triage Inspector").build(ui) {
-                        state::toggle_inspector();
+                    if MenuItem::new("Toggle MistLog").build(ui) {
+                        state::toggle_main();
                     }
-                    if MenuItem::new("Toggle Archive Manager").build(ui) {
-                        state::toggle_archive();
+                    let dock_label = if state::is_summary_undocked() {
+                        "Dock Encounter Summary"
+                    } else {
+                        "Undock Encounter Summary"
+                    };
+                    if MenuItem::new(dock_label).build(ui) {
+                        if state::is_summary_undocked() {
+                            state::dock_summary();
+                        } else {
+                            state::undock_summary();
+                        }
                     }
                 }),
             )

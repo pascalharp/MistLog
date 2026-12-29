@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use mistlog_core::{
     AppConfig, ArchiveEntry, ArchiveIndex, CacheKey, CompactReport, EiManager, EiReleaseInfo,
-    EiRunner, EiRuntimeStatus, EncounterMode, HtmlCache, LogEntry, LogParser, LogWatcher,
-    LogWatcherConfig, MistLogError, ReportCache, ResolvedLogDir, WatcherEvent, open_in_shell,
+    EiRunner, EiRuntimeStatus, HtmlCache, LogEntry, LogParser, LogWatcher, LogWatcherConfig,
+    MistLogError, ReportCache, ResolvedLogDir, WatcherEvent, open_in_shell,
     parse_and_normalize_file, resolve_logs_dir,
 };
 use tokio::runtime::{Builder, Runtime};
@@ -15,14 +15,15 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
-pub const WINDOW_INSPECTOR_TITLE: &str = "MistLog";
-pub const WINDOW_ARCHIVE_TITLE: &str = "MistLog Archive";
+pub const WINDOW_MAIN_TITLE: &str = "MistLog";
+pub const WINDOW_SUMMARY_TITLE: &str = "MistLog - Encounter Summary";
 
 const WM_KEYDOWN: u32 = 0x0100;
 const VK_ESCAPE: usize = 0x1B;
 
-static INSPECTOR_OPEN: AtomicBool = AtomicBool::new(false);
-static ARCHIVE_OPEN: AtomicBool = AtomicBool::new(false);
+static MAIN_OPEN: AtomicBool = AtomicBool::new(false);
+static SUMMARY_UNDOCKED: AtomicBool = AtomicBool::new(false);
+static UNDOCKED_OPEN: AtomicBool = AtomicBool::new(false);
 static RUNTIME: Mutex<Option<AddonRuntime>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub enum EngineCommand {
         key: CacheKey,
         open_after: bool,
     },
+    DeleteSingleLog(CacheKey),
+    ProbeEiHealth,
     StartBatchParse {
         keys: Vec<CacheKey>,
     },
@@ -74,9 +77,12 @@ pub struct UiSnapshot {
     pub ei_action_message: Option<String>,
     pub active_key: Option<CacheKey>,
     pub active_report: Option<Arc<CompactReport>>,
+    pub parsing_key: Option<CacheKey>,
     pub parse_in_progress: Option<String>,
     pub parse_error: Option<String>,
+    pub delete_error: Option<String>,
     pub html_generating: bool,
+    pub html_generating_key: Option<CacheKey>,
     pub batch_progress: Option<(usize, usize)>,
     pub watcher_active: bool,
     pub startup_complete: bool,
@@ -101,9 +107,12 @@ impl UiSnapshot {
             ei_action_message: None,
             active_key: None,
             active_report: None,
+            parsing_key: None,
             parse_in_progress: None,
             parse_error: None,
+            delete_error: None,
             html_generating: false,
+            html_generating_key: None,
             batch_progress: None,
             watcher_active: false,
             startup_complete: false,
@@ -160,8 +169,8 @@ impl Drop for AddonRuntime {
         for revert in self.reverts.drain(..).rev() {
             revert();
         }
-        INSPECTOR_OPEN.store(false, Ordering::Release);
-        ARCHIVE_OPEN.store(false, Ordering::Release);
+        MAIN_OPEN.store(false, Ordering::Release);
+        UNDOCKED_OPEN.store(false, Ordering::Release);
         self.cancel.cancel();
         if let Some(rt) = self.tokio_rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
@@ -543,10 +552,12 @@ impl EngineContext {
             if item.is_html() {
                 update_snapshot(&self.snapshot, |snap| {
                     snap.html_generating = false;
+                    snap.html_generating_key = None;
                     snap.parse_error = Some(msg.to_owned());
                 });
             } else {
                 update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = None;
                     snap.parse_in_progress = None;
                     snap.parse_error = Some(msg.to_owned());
                 });
@@ -624,7 +635,9 @@ impl EngineContext {
         auto_select: bool,
         auto_html: bool,
     ) {
+        let parsing_key = key.clone();
         update_snapshot(&self.snapshot, |snap| {
+            snap.parsing_key = Some(parsing_key);
             snap.parse_in_progress = Some(label);
             snap.parse_error = None;
         });
@@ -698,8 +711,10 @@ impl EngineContext {
         path: PathBuf,
         open_after: bool,
     ) {
+        let html_key = key.clone();
         update_snapshot(&self.snapshot, |snap| {
             snap.html_generating = true;
+            snap.html_generating_key = Some(html_key);
         });
         let html_cache = Arc::clone(&self.html_cache);
         let parse_combat_replay = self.config.parse_combat_replay_html;
@@ -760,6 +775,12 @@ impl EngineContext {
             EngineCommand::GenerateHtml { key, open_after } => {
                 self.handle_generate_html(key, open_after).await;
             }
+            EngineCommand::DeleteSingleLog(key) => {
+                self.handle_delete_single_log(key).await;
+            }
+            EngineCommand::ProbeEiHealth => {
+                self.handle_probe_ei_health().await;
+            }
             EngineCommand::StartBatchParse { keys } => {
                 self.handle_start_batch(keys);
             }
@@ -807,9 +828,14 @@ impl EngineContext {
     }
 
     async fn handle_select_log(&mut self, key: CacheKey) {
+        if is_summary_undocked() {
+            set_undocked_open(true);
+        }
+
         update_snapshot(&self.snapshot, |snap| {
             snap.active_key = Some(key.clone());
             snap.parse_error = None;
+            snap.delete_error = None;
         });
 
         let rc = Arc::clone(&self.report_cache);
@@ -826,13 +852,97 @@ impl EngineContext {
         if let Some(report) = cached {
             update_snapshot(&self.snapshot, |snap| {
                 snap.active_report = Some(Arc::new(report));
-                snap.parse_in_progress = None;
                 snap.parse_error = None;
             });
             return;
         }
 
-        self.handle_parse_request(key, JobPriority::High, true, false);
+        update_snapshot(&self.snapshot, |snap| {
+            snap.active_report = None;
+        });
+
+        if self.config.parse_on_select
+            && matches!(self.ei_status, Some(EiRuntimeStatus::Ready { .. }))
+        {
+            self.handle_parse_request(key, JobPriority::High, true, false);
+        }
+    }
+
+    async fn handle_delete_single_log(&mut self, key: CacheKey) {
+        let Some(logs_dir) = self.resolved_logs_dir.as_ref().map(|r| r.path.clone()) else {
+            update_snapshot(&self.snapshot, |snap| {
+                snap.delete_error = Some("Logs directory is not resolved.".to_owned());
+            });
+            return;
+        };
+
+        let archive = Arc::clone(&self.archive);
+        let rc = Arc::clone(&self.report_cache);
+        let hc = Arc::clone(&self.html_cache);
+        let del_key = key.clone();
+
+        let res = tokio::task::spawn_blocking(move || {
+            let mut arch = lock_unpoisoned(&archive);
+            let mut report_guard = lock_unpoisoned(&rc);
+            let mut html_guard = lock_unpoisoned(&hc);
+            arch.delete_single_entry(
+                &logs_dir,
+                &del_key,
+                report_guard.as_mut(),
+                html_guard.as_mut(),
+            )
+        })
+        .await;
+
+        match res {
+            Ok(Ok(report)) => {
+                if report.deleted_count > 0 {
+                    update_snapshot(&self.snapshot, |snap| {
+                        if snap.active_key.as_ref() == Some(&key) {
+                            snap.active_key = None;
+                            snap.active_report = None;
+                        }
+                        snap.delete_error = report.failed.first().map(|f| f.reason.clone());
+                    });
+                    self.publish_archive_and_caches();
+                } else if let Some(first_err) = report.failed.first() {
+                    update_snapshot(&self.snapshot, |snap| {
+                        snap.delete_error = Some(first_err.reason.clone());
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "single log delete failed");
+                update_snapshot(&self.snapshot, |snap| {
+                    snap.delete_error = Some(err.to_string());
+                });
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "single log delete worker panicked");
+            }
+        }
+    }
+
+    async fn handle_probe_ei_health(&mut self) {
+        let Some(manager) = self.ei_manager.clone() else {
+            return;
+        };
+        let status = manager.probe_health(&self.config).await;
+        tracing::info!(?status, "re-probed GW2EICLI runtime health");
+        let is_ready = matches!(status, EiRuntimeStatus::Ready { .. });
+        self.ei_status = Some(status.clone());
+        let installed = ei_installed_version(Some(&status), Some(&manager));
+        let update_avail = self
+            .ei_latest_release
+            .as_ref()
+            .is_some_and(|rel| is_newer_tag(installed.as_deref(), &rel.tag_name));
+        update_snapshot(&self.snapshot, |snap| {
+            snap.ei_status = Some(status);
+            snap.ei_update_available = update_avail;
+            if is_ready {
+                snap.parse_error = None;
+            }
+        });
     }
 
     fn handle_parse_request(
@@ -1170,6 +1280,7 @@ impl EngineContext {
             Ok(report) => {
                 let report_arc = Arc::new(report);
                 update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = None;
                     snap.parse_in_progress = None;
                     snap.parse_error = None;
                     if auto_select || snap.active_key.as_ref() == Some(&key) {
@@ -1188,12 +1299,14 @@ impl EngineContext {
             }
             Err(MistLogError::Cancelled) => {
                 update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = None;
                     snap.parse_in_progress = None;
                 });
             }
             Err(err) => {
                 tracing::warn!(error = %err, "GW2EICLI parse failed");
                 update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = None;
                     snap.parse_in_progress = None;
                     if auto_select || snap.active_key.as_ref() == Some(&key) {
                         snap.parse_error = Some(err.to_string());
@@ -1206,7 +1319,10 @@ impl EngineContext {
 
     fn handle_html_finished(&mut self, open_after: bool, result: mistlog_core::Result<PathBuf>) {
         self.active_job = None;
-        update_snapshot(&self.snapshot, |snap| snap.html_generating = false);
+        update_snapshot(&self.snapshot, |snap| {
+            snap.html_generating = false;
+            snap.html_generating_key = None;
+        });
         match result {
             Ok(path) => {
                 self.publish_archive_and_caches();
@@ -1421,22 +1537,6 @@ async fn run_engine(
     }
 }
 
-pub fn format_outcome_short(success: bool, wipe_hp_percent: Option<f32>) -> String {
-    if success {
-        "KILL".to_owned()
-    } else {
-        wipe_hp_percent.map_or_else(|| "WIPE".to_owned(), |hp| format!("WIPE {hp:.1}%"))
-    }
-}
-
-pub fn format_mode_short(mode: EncounterMode) -> &'static str {
-    match mode {
-        EncounterMode::Normal => "NM",
-        EncounterMode::Challenge => "CM",
-        EncounterMode::LegendaryChallenge => "LM",
-    }
-}
-
 pub fn install_runtime(runtime: AddonRuntime) {
     let mut guard = lock_unpoisoned(&RUNTIME);
     drop(guard.replace(runtime));
@@ -1465,28 +1565,39 @@ pub fn with_snapshot_try_read<R>(f: impl FnOnce(&UiSnapshot) -> R) -> Option<R> 
     Some(f(&read_guard))
 }
 
-pub fn is_inspector_open() -> bool {
-    INSPECTOR_OPEN.load(Ordering::Acquire)
+pub fn is_main_open() -> bool {
+    MAIN_OPEN.load(Ordering::Acquire)
 }
 
-pub fn set_inspector_open(open: bool) {
-    INSPECTOR_OPEN.store(open, Ordering::Release);
+pub fn set_main_open(open: bool) {
+    MAIN_OPEN.store(open, Ordering::Release);
 }
 
-pub fn toggle_inspector() {
-    let _ = INSPECTOR_OPEN.fetch_xor(true, Ordering::AcqRel);
+pub fn toggle_main() {
+    let _ = MAIN_OPEN.fetch_xor(true, Ordering::AcqRel);
 }
 
-pub fn is_archive_open() -> bool {
-    ARCHIVE_OPEN.load(Ordering::Acquire)
+pub fn is_summary_undocked() -> bool {
+    SUMMARY_UNDOCKED.load(Ordering::Acquire)
 }
 
-pub fn set_archive_open(open: bool) {
-    ARCHIVE_OPEN.store(open, Ordering::Release);
+pub fn is_undocked_open() -> bool {
+    UNDOCKED_OPEN.load(Ordering::Acquire)
 }
 
-pub fn toggle_archive() {
-    let _ = ARCHIVE_OPEN.fetch_xor(true, Ordering::AcqRel);
+pub fn set_undocked_open(open: bool) {
+    UNDOCKED_OPEN.store(open, Ordering::Release);
+}
+
+pub fn undock_summary() {
+    SUMMARY_UNDOCKED.store(true, Ordering::Release);
+    UNDOCKED_OPEN.store(true, Ordering::Release);
+}
+
+pub fn dock_summary() {
+    SUMMARY_UNDOCKED.store(false, Ordering::Release);
+    UNDOCKED_OPEN.store(false, Ordering::Release);
+    MAIN_OPEN.store(true, Ordering::Release);
 }
 
 /// Closes open `MistLog` windows on Escape without aliasing `AtomicBool` as `&mut bool`.
@@ -1498,8 +1609,7 @@ pub extern "C-unwind" fn on_wnd_proc(
 ) -> u32 {
     if u_msg == WM_KEYDOWN
         && w_param.0 == VK_ESCAPE
-        && (ARCHIVE_OPEN.swap(false, Ordering::AcqRel)
-            || INSPECTOR_OPEN.swap(false, Ordering::AcqRel))
+        && (UNDOCKED_OPEN.swap(false, Ordering::AcqRel) || MAIN_OPEN.swap(false, Ordering::AcqRel))
     {
         return 0;
     }

@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use mistlog_core::constants::DOTNET_DOWNLOAD_URL;
 use mistlog_core::{AppConfig, EiRuntimeStatus, LogDirSource, open_in_shell};
-use nexus::imgui::Ui;
+use nexus::imgui::{TreeNodeFlags, Ui};
 
 use crate::state::{
-    EngineCommand, UiSnapshot, send_command, toggle_archive, toggle_inspector,
-    with_snapshot_try_read,
+    EngineCommand, UiSnapshot, dock_summary, is_summary_undocked, send_command, toggle_main,
+    undock_summary, with_snapshot_try_read,
 };
 
 struct OptionsDraft {
@@ -126,12 +126,21 @@ pub fn render_options(ui: &Ui<'_>) {
         render_limits_and_cache_section(ui, snap, draft);
         ui.separator();
 
-        if ui.button("Toggle Triage Inspector") {
-            toggle_inspector();
+        if ui.button("Toggle MistLog") {
+            toggle_main();
         }
         ui.same_line();
-        if ui.button("Toggle Archive Manager") {
-            toggle_archive();
+        let dock_label = if is_summary_undocked() {
+            "Dock Encounter Summary"
+        } else {
+            "Undock Encounter Summary"
+        };
+        if ui.button(dock_label) {
+            if is_summary_undocked() {
+                dock_summary();
+            } else {
+                undock_summary();
+            }
         }
     });
 
@@ -198,16 +207,16 @@ fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
             ui.text_colored([0.95, 0.80, 0.35, 1.0], "Status: Not installed");
         }
         Some(EiRuntimeStatus::DotNetMissing { details, .. }) => {
-            ui.text_colored(
-                [1.0, 0.45, 0.45, 1.0],
-                format!("Status: .NET 10 runtime missing ({details})"),
-            );
+            ui.text_colored([1.0, 0.45, 0.45, 1.0], "Status: .NET 10 runtime missing");
+            if ui.collapsing_header("Details##dotnet_details", TreeNodeFlags::empty()) {
+                ui.text_wrapped(details);
+            }
         }
         Some(EiRuntimeStatus::LaunchFailed { details }) => {
-            ui.text_colored(
-                [1.0, 0.45, 0.45, 1.0],
-                format!("Status: Launch failed ({details})"),
-            );
+            ui.text_colored([1.0, 0.45, 0.45, 1.0], "Status: Launch failed");
+            if ui.collapsing_header("Details##launch_details", TreeNodeFlags::empty()) {
+                ui.text_wrapped(details);
+            }
         }
     }
 
@@ -244,6 +253,10 @@ fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
         if ui.button("Check for Updates") {
             send_command(EngineCommand::CheckEiUpdates);
         }
+        ui.same_line();
+        if ui.button("Re-check") {
+            send_command(EngineCommand::ProbeEiHealth);
+        }
     }
 
     if let Some(msg) = &snap.ei_action_message {
@@ -278,22 +291,29 @@ fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
 
 fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig) {
     ui.text("Auto-Parse & Generation (saves immediately)");
-    ui.text_disabled("Indexing is always on so every pull appears in Archive Manager.");
+    ui.text_disabled("Indexing is always on so every pull appears in MistLog.");
 
     let mut next = cfg.clone();
     let mut changed = false;
 
     changed |= ui.checkbox(
-        "Auto-parse new logs (fast triage)",
+        "Auto-parse when clicking an unparsed log",
+        &mut next.parse_on_select,
+    );
+    changed |= ui.checkbox(
+        "Auto-parse new logs (fast summary)",
         &mut next.auto_parse_new_logs,
     );
     changed |= ui.checkbox("Auto-generate offline HTML", &mut next.auto_generate_html);
 
     ui.text_disabled("Auto-parse categories:");
     let cats = &mut next.auto_parse_categories;
-    changed |= ui.checkbox("Raids", &mut cats.raids);
-    ui.same_line();
-    changed |= ui.checkbox("Strikes", &mut cats.strikes);
+    let mut raids_and_strikes = cats.raids || cats.strikes;
+    if ui.checkbox("Raids", &mut raids_and_strikes) {
+        cats.raids = raids_and_strikes;
+        cats.strikes = raids_and_strikes;
+        changed = true;
+    }
     ui.same_line();
     changed |= ui.checkbox("Fractals", &mut cats.fractals);
     ui.same_line();

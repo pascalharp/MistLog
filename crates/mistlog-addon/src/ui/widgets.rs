@@ -1,0 +1,440 @@
+use std::f32::consts::{PI, TAU};
+
+use nexus::imgui::{StyleColor, Ui};
+
+pub const COLOR_ACCENT: [f32; 4] = [0.24, 0.48, 0.78, 1.0];
+pub const COLOR_ACCENT_HOVER: [f32; 4] = [0.30, 0.56, 0.88, 1.0];
+pub const COLOR_MUTED_BTN: [f32; 4] = [0.18, 0.19, 0.22, 0.85];
+pub const COLOR_MUTED_BTN_HOVER: [f32; 4] = [0.24, 0.26, 0.30, 0.95];
+pub const COLOR_TEXT_MUTED: [f32; 4] = [0.60, 0.62, 0.66, 1.0];
+pub const COLOR_KILL: [f32; 4] = [0.45, 0.90, 0.55, 1.0];
+pub const COLOR_WIPE: [f32; 4] = [0.95, 0.48, 0.42, 1.0];
+pub const COLOR_WARN: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
+pub const COLOR_DANGER_BG: [f32; 4] = [0.62, 0.20, 0.18, 0.95];
+pub const COLOR_DANGER_BG_HOVER: [f32; 4] = [0.76, 0.25, 0.22, 1.0];
+
+/// Draws a smooth 16-segment rotating comet arc driven by `ui.time()`.
+#[allow(clippy::cast_possible_truncation)]
+pub fn render_spinner(ui: &Ui<'_>, radius: f32, thickness: f32, color: [f32; 4]) {
+    let origin = ui.cursor_screen_pos();
+    let diameter = radius * 2.0;
+    ui.dummy([diameter, diameter]);
+
+    let center = [origin[0] + radius, origin[1] + radius];
+    let angle_offset = (ui.time() * 4.5) as f32;
+    let segments: u8 = 16;
+    let arc_span = PI * 1.5;
+    let draw = ui.get_window_draw_list();
+
+    for i in 0..segments {
+        let t0 = f32::from(i) / f32::from(segments);
+        let t1 = f32::from(i + 1) / f32::from(segments);
+        let a0 = angle_offset + t0 * arc_span;
+        let a1 = angle_offset + t1 * arc_span;
+        let p0 = [center[0] + a0.cos() * radius, center[1] + a0.sin() * radius];
+        let p1 = [center[0] + a1.cos() * radius, center[1] + a1.sin() * radius];
+        let seg_color = [color[0], color[1], color[2], color[3] * t1];
+        draw.add_line(p0, p1, seg_color)
+            .thickness(thickness)
+            .build();
+    }
+}
+
+/// Renders an inline busy pill containing a small animated spinner and `label`.
+pub fn render_busy_pill(ui: &Ui<'_>, id: &str, label: &str) {
+    let frame_h = ui.frame_height();
+    let spinner_r = (frame_h * 0.26).clamp(4.0, 6.5);
+    let text_w = ui.calc_text_size(label)[0];
+    let pad_x = 8.0;
+    let gap = 6.0;
+    let width = pad_x + spinner_r * 2.0 + gap + text_w + pad_x;
+
+    let pos = ui.cursor_screen_pos();
+    let _ = ui.invisible_button(id, [width, frame_h]);
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], COLOR_ACCENT)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+
+    let center = [pos[0] + pad_x + spinner_r, pos[1] + frame_h * 0.5];
+    draw_spinner_at(
+        &draw,
+        ui.time(),
+        center,
+        spinner_r,
+        1.7,
+        [1.0, 1.0, 1.0, 1.0],
+    );
+
+    let text_h = ui.calc_text_size(label)[1];
+    let text_pos = [
+        pos[0] + pad_x + spinner_r * 2.0 + gap,
+        pos[1] + (frame_h - text_h) * 0.5,
+    ];
+    draw.add_text(text_pos, [1.0, 1.0, 1.0, 1.0], label);
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn draw_spinner_at(
+    draw: &nexus::imgui::DrawListMut<'_>,
+    time: f64,
+    center: [f32; 2],
+    radius: f32,
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let angle_offset = (time * 4.5) as f32;
+    let segments: u8 = 16;
+    let arc_span = TAU * 0.75;
+
+    for i in 0..segments {
+        let t0 = f32::from(i) / f32::from(segments);
+        let t1 = f32::from(i + 1) / f32::from(segments);
+        let a0 = angle_offset + t0 * arc_span;
+        let a1 = angle_offset + t1 * arc_span;
+        let p0 = [center[0] + a0.cos() * radius, center[1] + a0.sin() * radius];
+        let p1 = [center[0] + a1.cos() * radius, center[1] + a1.sin() * radius];
+        let seg_color = [color[0], color[1], color[2], color[3] * t1];
+        draw.add_line(p0, p1, seg_color)
+            .thickness(thickness)
+            .build();
+    }
+}
+
+fn with_button_colors<R>(
+    ui: &Ui<'_>,
+    btn: [f32; 4],
+    hover: [f32; 4],
+    active: [f32; 4],
+    text: [f32; 4],
+    f: impl FnOnce() -> R,
+) -> R {
+    let _c1 = ui.push_style_color(StyleColor::Button, btn);
+    let _c2 = ui.push_style_color(StyleColor::ButtonHovered, hover);
+    let _c3 = ui.push_style_color(StyleColor::ButtonActive, active);
+    let _c4 = ui.push_style_color(StyleColor::Text, text);
+    f()
+}
+
+/// Renders a toggle pill button (`Raids`, `Fractals`, `WvW`, `Other`).
+pub fn toggle_pill(ui: &Ui<'_>, label: &str, active: &mut bool) -> bool {
+    let clicked = if *active {
+        with_button_colors(
+            ui,
+            COLOR_ACCENT,
+            COLOR_ACCENT_HOVER,
+            COLOR_ACCENT,
+            [1.0, 1.0, 1.0, 1.0],
+            || ui.button(label),
+        )
+    } else {
+        with_button_colors(
+            ui,
+            COLOR_MUTED_BTN,
+            COLOR_MUTED_BTN_HOVER,
+            COLOR_MUTED_BTN,
+            COLOR_TEXT_MUTED,
+            || ui.button(label),
+        )
+    };
+
+    if clicked {
+        *active = !*active;
+        return true;
+    }
+    false
+}
+
+/// Renders a muted button simulating `ImGui` 1.80 disabled state with a hover tooltip.
+pub fn disabled_button_with_tooltip(ui: &Ui<'_>, label: &str, tooltip: &str) {
+    let _ = with_button_colors(
+        ui,
+        [0.16, 0.17, 0.19, 0.65],
+        [0.16, 0.17, 0.19, 0.65],
+        [0.16, 0.17, 0.19, 0.65],
+        [0.48, 0.50, 0.54, 0.85],
+        || ui.button(label),
+    );
+    if ui.is_item_hovered() {
+        ui.tooltip_text(tooltip);
+    }
+}
+
+/// Renders a button with a crisp vector trash-can icon and optional text label.
+pub fn icon_button_trash(ui: &Ui<'_>, id: &str, text: Option<&str>, tooltip: &str) -> bool {
+    let frame_h = ui.frame_height();
+    let icon_size = (frame_h * 0.62).clamp(11.0, 15.0);
+    let pad_x = 7.0;
+    let gap = if text.is_some() { 5.0 } else { 0.0 };
+    let text_size = text.map_or([0.0, 0.0], |t| ui.calc_text_size(t));
+    let width = pad_x + icon_size + gap + text_size[0] + pad_x;
+
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [width, frame_h]);
+    let hovered = ui.is_item_hovered();
+    let active = ui.is_item_active();
+
+    let bg = if active {
+        COLOR_DANGER_BG
+    } else if hovered {
+        [0.34, 0.18, 0.18, 0.95]
+    } else {
+        COLOR_MUTED_BTN
+    };
+    let fg = if hovered || active {
+        [0.98, 0.56, 0.52, 1.0]
+    } else {
+        COLOR_TEXT_MUTED
+    };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(
+        pos,
+        [pos[0] + width, pos[1] + frame_h],
+        if hovered {
+            COLOR_WIPE
+        } else {
+            [0.32, 0.34, 0.38, 0.70]
+        },
+    )
+    .rounding(3.0)
+    .build();
+
+    let ix = pos[0] + pad_x;
+    let iy = pos[1] + (frame_h - icon_size) * 0.5;
+    let s = icon_size;
+    // Lid handle
+    draw.add_line(
+        [ix + s * 0.34, iy + s * 0.10],
+        [ix + s * 0.66, iy + s * 0.10],
+        fg,
+    )
+    .thickness(1.3)
+    .build();
+    // Lid bar
+    draw.add_line(
+        [ix + s * 0.14, iy + s * 0.25],
+        [ix + s * 0.86, iy + s * 0.25],
+        fg,
+    )
+    .thickness(1.4)
+    .build();
+    // Body outline
+    draw.add_rect(
+        [ix + s * 0.22, iy + s * 0.28],
+        [ix + s * 0.78, iy + s * 0.92],
+        fg,
+    )
+    .thickness(1.2)
+    .build();
+    // Vertical ribs
+    draw.add_line(
+        [ix + s * 0.42, iy + s * 0.42],
+        [ix + s * 0.42, iy + s * 0.78],
+        fg,
+    )
+    .thickness(1.1)
+    .build();
+    draw.add_line(
+        [ix + s * 0.58, iy + s * 0.42],
+        [ix + s * 0.58, iy + s * 0.78],
+        fg,
+    )
+    .thickness(1.1)
+    .build();
+
+    if let Some(label) = text {
+        draw.add_text(
+            [
+                pos[0] + pad_x + icon_size + gap,
+                pos[1] + (frame_h - text_size[1]) * 0.5,
+            ],
+            fg,
+            label,
+        );
+    }
+
+    if hovered {
+        ui.tooltip_text(tooltip);
+    }
+    clicked
+}
+
+/// Renders a square button drawing a crisp top-right undock arrow (`[↗]`).
+pub fn icon_button_undock(ui: &Ui<'_>, id: &str, tooltip: &str) -> bool {
+    icon_button_arrow_box(ui, id, false, tooltip)
+}
+
+/// Renders a square button drawing a crisp bottom-left dock arrow (`[↙]`).
+pub fn icon_button_dock(ui: &Ui<'_>, id: &str, tooltip: &str) -> bool {
+    icon_button_arrow_box(ui, id, true, tooltip)
+}
+
+fn icon_button_arrow_box(ui: &Ui<'_>, id: &str, dock_in: bool, tooltip: &str) -> bool {
+    let size = ui.frame_height();
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [size, size]);
+    let hovered = ui.is_item_hovered();
+    let active = ui.is_item_active();
+
+    let bg = if active {
+        COLOR_ACCENT
+    } else if hovered {
+        COLOR_MUTED_BTN_HOVER
+    } else {
+        COLOR_MUTED_BTN
+    };
+    let fg = if hovered || active {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.82, 0.84, 0.88, 1.0]
+    };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(
+        pos,
+        [pos[0] + size, pos[1] + size],
+        if hovered {
+            COLOR_ACCENT
+        } else {
+            [0.32, 0.34, 0.38, 0.70]
+        },
+    )
+    .rounding(3.0)
+    .build();
+
+    let m = size * 0.24;
+    let x0 = pos[0] + m;
+    let y0 = pos[1] + m;
+    let x1 = pos[0] + size - m;
+    let y1 = pos[1] + size - m;
+    let mid_x = f32::midpoint(x0, x1);
+    let mid_y = f32::midpoint(y0, y1);
+
+    if dock_in {
+        // Shaft from top-right to bottom-left corner + arrowhead pointing down-left.
+        draw.add_line([x1, y0], [x0 + 1.0, y1 - 1.0], fg)
+            .thickness(1.5)
+            .build();
+        draw.add_line([x0, y1], [mid_x, y1], fg)
+            .thickness(1.5)
+            .build();
+        draw.add_line([x0, y1], [x0, mid_y], fg)
+            .thickness(1.5)
+            .build();
+    } else {
+        // Outer L-corner + arrow pointing up-right.
+        draw.add_line([x0, mid_y], [x0, y1], fg)
+            .thickness(1.3)
+            .build();
+        draw.add_line([x0, y1], [mid_x, y1], fg)
+            .thickness(1.3)
+            .build();
+        draw.add_line([x0 + 1.5, y1 - 1.5], [x1, y0], fg)
+            .thickness(1.5)
+            .build();
+        draw.add_line([mid_x, y0], [x1, y0], fg)
+            .thickness(1.5)
+            .build();
+        draw.add_line([x1, y0], [x1, mid_y], fg)
+            .thickness(1.5)
+            .build();
+    }
+
+    if hovered {
+        ui.tooltip_text(tooltip);
+    }
+    clicked
+}
+
+/// Computes the exact pixel width needed for a Trash icon button with text label.
+pub fn trash_button_width(ui: &Ui<'_>, text: &str) -> f32 {
+    let frame_h = ui.frame_height();
+    let icon_size = (frame_h * 0.62).clamp(11.0, 15.0);
+    let text_w = ui.calc_text_size(text)[0];
+    7.0 + icon_size + 5.0 + text_w + 7.0
+}
+
+/// Renders a solid accent button (used for primary actions like `Parse Summary` / `Confirm`).
+pub fn accent_button(ui: &Ui<'_>, label: &str) -> bool {
+    with_button_colors(
+        ui,
+        COLOR_ACCENT,
+        COLOR_ACCENT_HOVER,
+        COLOR_ACCENT,
+        [1.0, 1.0, 1.0, 1.0],
+        || ui.button(label),
+    )
+}
+
+/// Renders a solid danger button (used for `Confirm` inside inline delete prompt).
+pub fn danger_button(ui: &Ui<'_>, label: &str) -> bool {
+    with_button_colors(
+        ui,
+        COLOR_DANGER_BG,
+        COLOR_DANGER_BG_HOVER,
+        COLOR_DANGER_BG,
+        [1.0, 1.0, 1.0, 1.0],
+        || ui.button(label),
+    )
+}
+
+/// Renders a subtle right-aligned disclosure button with a drawn triangle icon.
+pub fn disclosure_toggle(ui: &Ui<'_>, id: &str, label: &str, open: &mut bool) {
+    let frame_h = ui.frame_height();
+    let tri_w = 10.0;
+    let gap = 4.0;
+    let text_size = ui.calc_text_size(label);
+    let width = tri_w + gap + text_size[0] + 4.0;
+
+    let pos = ui.cursor_screen_pos();
+    if ui.invisible_button(id, [width, frame_h]) {
+        *open = !*open;
+    }
+    let hovered = ui.is_item_hovered();
+    let fg = if hovered {
+        [0.95, 0.96, 0.98, 1.0]
+    } else {
+        COLOR_TEXT_MUTED
+    };
+
+    let draw = ui.get_window_draw_list();
+    let cx = pos[0] + tri_w * 0.5;
+    let cy = pos[1] + frame_h * 0.5;
+    if *open {
+        draw.add_triangle(
+            [cx - 4.0, cy - 2.5],
+            [cx + 4.0, cy - 2.5],
+            [cx, cy + 3.5],
+            fg,
+        )
+        .filled(true)
+        .build();
+    } else {
+        draw.add_triangle(
+            [cx - 2.5, cy - 4.0],
+            [cx + 3.5, cy],
+            [cx - 2.5, cy + 4.0],
+            fg,
+        )
+        .filled(true)
+        .build();
+    }
+    draw.add_text(
+        [
+            pos[0] + tri_w + gap,
+            pos[1] + (frame_h - text_size[1]) * 0.5,
+        ],
+        fg,
+        label,
+    );
+}
