@@ -1,33 +1,29 @@
 use std::time::{Duration, Instant};
 
 use mistlog_core::constants::DOTNET_DOWNLOAD_URL;
-use mistlog_core::{
-    ArchiveEntry, CacheKey, CompactReport, EiRuntimeStatus, PlayerPhaseStats, open_in_shell,
-};
-use nexus::imgui::{
-    Image, TableBgTarget, TableColumnFlags, TableColumnSetup, TableFlags, TableSortDirection, Ui,
-};
+use mistlog_core::{ArchiveEntry, CacheKey, CompactReport, EiRuntimeStatus, open_in_shell};
+use nexus::imgui::Ui;
 
 use crate::format::{
-    format_banner_outcome, format_duration_long, format_full_time, format_local_file_url,
-    format_u64_thousands,
+    compute_phase_rows, format_banner_outcome, format_duration_long, format_full_time,
+    format_local_file_url, format_phase_range,
 };
 use crate::state::{EngineCommand, JobPriority, UiSnapshot, send_command};
-use crate::textures::profession_texture;
+use crate::ui::tab_dps::{DpsTabState, render_dps_tab};
 use crate::ui::widgets::{
     ActionButtonClick, ActionButtonState, COLOR_ACCENT, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE,
     accent_button, align_right_on_same_line, danger_button, disabled_button_with_tooltip,
     icon_button_dock, icon_button_trash, icon_button_undock, render_busy_pill, render_spinner,
-    status_action_button, trash_button_width,
+    selectable_pill, status_action_button, trash_button_width,
 };
 
-const DPS_COL_SUB: usize = 0;
-const DPS_COL_PLAYER: usize = 1;
-const DPS_COL_TARGET: usize = 2;
-const DPS_COL_CLEAVE: usize = 3;
-const DPS_COL_BREAKBAR: usize = 4;
-
-const SPEC_ICON_SIZE: [f32; 2] = [18.0, 18.0];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SummaryTab {
+    #[default]
+    Dps,
+    Boons,
+    Deaths,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryAction {
@@ -36,27 +32,16 @@ pub enum SummaryAction {
     Dock,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SummaryUiState {
     confirming_delete_key: Option<CacheKey>,
-    dps_sort_col: usize,
-    dps_sort_asc: bool,
+    dps: DpsTabState,
+    selected_tab: SummaryTab,
+    selected_phase: usize,
+    last_report_key: Option<CacheKey>,
     copied_until: Option<Instant>,
     html_copied_until: Option<Instant>,
     shell_error: Option<String>,
-}
-
-impl Default for SummaryUiState {
-    fn default() -> Self {
-        Self {
-            confirming_delete_key: None,
-            dps_sort_col: DPS_COL_TARGET,
-            dps_sort_asc: false,
-            copied_until: None,
-            html_copied_until: None,
-            shell_error: None,
-        }
-    }
 }
 
 pub fn render_summary(
@@ -68,6 +53,10 @@ pub fn render_summary(
     if state.confirming_delete_key.as_ref() != snap.active_key.as_ref() {
         state.confirming_delete_key = None;
         state.html_copied_until = None;
+    }
+    if state.last_report_key != snap.active_key {
+        state.selected_phase = 0;
+        state.last_report_key.clone_from(&snap.active_key);
     }
 
     let selected_entry = snap
@@ -325,7 +314,33 @@ fn render_body(
     if let Some(report) = snap.active_report.as_deref()
         && !is_parsing_this
     {
-        render_dps_table(ui, state, report, snap.config.show_dps_bars);
+        if state.selected_phase >= report.phases.len() {
+            state.selected_phase = 0;
+        }
+        render_phase_bar(ui, report, &mut state.selected_phase);
+        render_summary_tabs(ui, &mut state.selected_tab);
+        ui.separator();
+
+        match state.selected_tab {
+            SummaryTab::Dps => render_dps_tab(
+                ui,
+                &mut state.dps,
+                report,
+                state.selected_phase,
+                snap.config.show_dps_bars,
+                snap.config.show_account_names,
+            ),
+            SummaryTab::Boons => {
+                render_centered_message(ui, "Subgroup Boons", Some("Arriving next in Step 4.4b"));
+            }
+            SummaryTab::Deaths => {
+                render_centered_message(
+                    ui,
+                    "Deaths & Mechanics",
+                    Some("Arriving next in Step 4.4c"),
+                );
+            }
+        }
         return;
     }
 
@@ -614,286 +629,109 @@ fn render_centered_launch_failed(ui: &Ui<'_>, details: &str) {
     }
 }
 
-fn breakbar_value(stats: &PlayerPhaseStats, targetless: bool) -> f32 {
-    if targetless {
-        stats.all_breakbar
-    } else {
-        stats.target_breakbar
+fn render_phase_bar(ui: &Ui<'_>, report: &CompactReport, selected_phase: &mut usize) {
+    let bar = compute_phase_rows(&report.phases, *selected_phase);
+    if bar.row1.is_empty() {
+        return;
     }
-}
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn breakbar_rounded_u64(stats: &PlayerPhaseStats, targetless: bool) -> u64 {
-    breakbar_value(stats, targetless).round().max(0.0) as u64
-}
+    render_wrapped_phase_row(
+        ui,
+        "p1",
+        report,
+        &bar.row1,
+        *selected_phase,
+        bar.active_row1,
+        selected_phase,
+    );
 
-fn bar_metric_value(stats: &PlayerPhaseStats, sort_col: usize, targetless: bool) -> f32 {
-    match sort_col {
-        DPS_COL_CLEAVE => stats.all_dps as f32,
-        DPS_COL_BREAKBAR => breakbar_value(stats, targetless).max(0.0),
-        _ => stats.target_dps as f32,
+    if !bar.row2.is_empty() {
+        ui.indent_by(14.0);
+        render_wrapped_phase_row(
+            ui,
+            "p2",
+            report,
+            &bar.row2,
+            *selected_phase,
+            usize::MAX,
+            selected_phase,
+        );
+        ui.unindent_by(14.0);
     }
+
+    ui.separator();
 }
 
-fn render_dps_table(
+fn render_wrapped_phase_row(
     ui: &Ui<'_>,
-    state: &mut SummaryUiState,
+    row_tag: &str,
     report: &CompactReport,
-    show_dps_bars: bool,
+    indices: &[usize],
+    current_selected: usize,
+    parent_highlight: usize,
+    selected_out: &mut usize,
 ) {
-    let Some(phase0) = report.phases.first() else {
-        render_centered_message(ui, "No combat phase data available in this report.", None);
-        return;
-    };
+    let row_right = ui.cursor_screen_pos()[0] + ui.content_region_avail()[0];
+    let gap = 4.0;
+    let mut first_on_line = true;
 
-    let targetless = report.encounter.targetless;
-    let table_x0 = ui.cursor_screen_pos()[0];
-    let table_w = ui.content_region_avail()[0].max(1.0);
-
-    let mut flags = TableFlags::SORTABLE | TableFlags::BORDERS_INNER_H | TableFlags::SCROLL_Y;
-    if !show_dps_bars {
-        flags |= TableFlags::ROW_BG;
-    }
-    let Some(_table) = ui.begin_table_with_flags("##mistlog_dps_table", 5, flags) else {
-        return;
-    };
-
-    ui.table_setup_scroll_freeze(0, 1);
-    setup_dps_table_columns(ui);
-    ui.table_headers_row();
-
-    if let Some(specs_mut) = ui.table_sort_specs_mut() {
-        specs_mut.conditional_sort(|specs| {
-            if let Some(spec) = specs.iter().next() {
-                state.dps_sort_col = spec.column_idx();
-                state.dps_sort_asc = spec.sort_direction() == Some(TableSortDirection::Ascending);
-            }
-        });
-    }
-
-    let mut rows: Vec<&PlayerPhaseStats> = phase0.players.iter().collect();
-    let sort_col = state.dps_sort_col;
-    let sort_asc = state.dps_sort_asc;
-    rows.sort_by(|a, b| {
-        let pa = report.players.get(a.player_index);
-        let pb = report.players.get(b.player_index);
-        let ord = match sort_col {
-            DPS_COL_SUB => pa.map(|p| p.group).cmp(&pb.map(|p| p.group)),
-            DPS_COL_PLAYER => pa
-                .map(|p| p.name.to_ascii_lowercase())
-                .cmp(&pb.map(|p| p.name.to_ascii_lowercase())),
-            DPS_COL_CLEAVE => a.all_dps.cmp(&b.all_dps),
-            DPS_COL_BREAKBAR => {
-                breakbar_value(a, targetless).total_cmp(&breakbar_value(b, targetless))
-            }
-            _ => a.target_dps.cmp(&b.target_dps),
-        };
-        let directed = if sort_asc { ord } else { ord.reverse() };
-        directed.then_with(|| b.target_dps.cmp(&a.target_dps))
-    });
-
-    let max_metric = rows
-        .iter()
-        .map(|st| bar_metric_value(st, sort_col, targetless))
-        .fold(1.0_f32, f32::max);
-
-    let mut total_target: u64 = 0;
-    let mut total_cleave: u64 = 0;
-    let mut total_breakbar: u64 = 0;
-
-    for st in &rows {
-        let Some(player) = report.players.get(st.player_index) else {
+    for &idx in indices {
+        let Some(phase) = report.phases.get(idx) else {
             continue;
         };
-        let bb = breakbar_rounded_u64(st, targetless);
-        total_target = total_target.saturating_add(u64::from(st.target_dps));
-        total_cleave = total_cleave.saturating_add(u64::from(st.all_dps));
-        total_breakbar = total_breakbar.saturating_add(bb);
-
-        let bar_end_x = show_dps_bars.then(|| {
-            let pct = (bar_metric_value(st, sort_col, targetless) / max_metric).clamp(0.0, 1.0);
-            table_x0 + table_w * pct
-        });
-        let is_self = !report.encounter.recorded_by.is_empty()
-            && player
-                .name
-                .eq_ignore_ascii_case(&report.encounter.recorded_by);
-        render_dps_row(ui, player, st, bb, bar_end_x, is_self);
+        let label = phase.name.as_str();
+        let pill_w = ui.calc_text_size(label)[0] + 16.0;
+        if !first_on_line {
+            let next_x = ui.cursor_screen_pos()[0] + gap + pill_w;
+            if next_x <= row_right {
+                ui.same_line_with_spacing(0.0, gap);
+            }
+        }
+        let id = format!("{row_tag}_{idx}");
+        let is_selected = idx == current_selected;
+        let is_parent = idx == parent_highlight && !is_selected;
+        if selectable_pill(ui, &id, label, is_selected, is_parent) {
+            *selected_out = idx;
+        }
+        if ui.is_item_hovered() {
+            ui.tooltip_text(format!(
+                "{}\n{}",
+                phase.name,
+                format_phase_range(phase.start_ms, phase.end_ms)
+            ));
+        }
+        first_on_line = false;
     }
-
-    render_dps_total_row(ui, total_target, total_cleave, total_breakbar);
 }
 
-fn setup_dps_table_columns(ui: &Ui<'_>) {
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Sub",
-        flags: TableColumnFlags::WIDTH_FIXED,
-        init_width_or_weight: 36.0,
-        ..TableColumnSetup::new("Sub")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Player",
-        flags: TableColumnFlags::WIDTH_STRETCH,
-        init_width_or_weight: 1.0,
-        ..TableColumnSetup::new("Player")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Target DPS",
-        flags: TableColumnFlags::WIDTH_FIXED
-            | TableColumnFlags::DEFAULT_SORT
-            | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 90.0,
-        ..TableColumnSetup::new("Target DPS")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Cleave",
-        flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
-        ..TableColumnSetup::new("Cleave")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Breakbar",
-        flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
-        ..TableColumnSetup::new("Breakbar")
-    });
-}
-
-fn render_dps_row(
-    ui: &Ui<'_>,
-    player: &mistlog_core::PlayerInfo,
-    st: &PlayerPhaseStats,
-    breakbar: u64,
-    bar_end_x: Option<f32>,
-    is_self: bool,
-) {
-    let bar = bar_end_x.map(|end_x| {
-        let rgb = player.profession.color_rgb();
-        (end_x, [rgb[0], rgb[1], rgb[2], 0.25])
-    });
-
-    ui.table_next_row();
-
-    // Col 0: Sub
-    ui.table_next_column();
-    let row_h = ui.frame_height().max(20.0);
-    if let Some((end_x, bar_color)) = bar {
-        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
-    }
-    render_centered_cell_text(ui, &player.group.to_string(), COLOR_TEXT_MUTED);
-
-    // Col 1: Spec icon + Player name
-    ui.table_next_column();
-    if let Some((end_x, bar_color)) = bar {
-        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
-    }
-    if let Some(tex_id) = profession_texture(&player.profession) {
-        Image::new(tex_id, SPEC_ICON_SIZE).build(ui);
-        ui.same_line_with_spacing(0.0, 5.0);
-    }
-    if is_self {
-        ui.text_colored([1.0, 0.96, 0.78, 1.0], &player.name);
-    } else {
-        ui.text(&player.name);
-    }
-    if ui.is_item_hovered() {
-        ui.tooltip_text(format!(
-            "{} | {}\nPower: {} | Condi: {}\nDowns: {} | Deaths: {}",
-            player.profession,
-            player.account,
-            format_u64_thousands(u64::from(st.target_power_dps)),
-            format_u64_thousands(u64::from(st.target_condi_dps)),
-            st.downs,
-            st.deaths
-        ));
-    }
-
-    // Col 2: Target DPS
-    ui.table_next_column();
-    if let Some((end_x, bar_color)) = bar {
-        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
-    }
-    render_right_aligned(
+fn render_summary_tabs(ui: &Ui<'_>, selected_tab: &mut SummaryTab) {
+    if selectable_pill(
         ui,
-        &format_u64_thousands(u64::from(st.target_dps)),
-        [0.95, 0.96, 0.98, 1.0],
-    );
-
-    // Col 3: Cleave DPS
-    ui.table_next_column();
-    if let Some((end_x, bar_color)) = bar {
-        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+        "tab_dps",
+        "DPS & Breakbar",
+        *selected_tab == SummaryTab::Dps,
+        false,
+    ) {
+        *selected_tab = SummaryTab::Dps;
     }
-    render_right_aligned(
+    ui.same_line_with_spacing(0.0, 4.0);
+    if selectable_pill(
         ui,
-        &format_u64_thousands(u64::from(st.all_dps)),
-        COLOR_TEXT_MUTED,
-    );
-
-    // Col 4: Breakbar
-    ui.table_next_column();
-    if let Some((end_x, bar_color)) = bar {
-        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+        "tab_boons",
+        "Subgroup Boons",
+        *selected_tab == SummaryTab::Boons,
+        false,
+    ) {
+        *selected_tab = SummaryTab::Boons;
     }
-    render_right_aligned(ui, &format_u64_thousands(breakbar), COLOR_TEXT_MUTED);
-}
-
-fn render_dps_total_row(ui: &Ui<'_>, total_target: u64, total_cleave: u64, total_breakbar: u64) {
-    ui.table_next_row();
-    ui.table_set_bg_color(TableBgTarget::ROW_BG0, [0.16, 0.18, 0.22, 0.88]);
-
-    ui.table_next_column();
-    render_centered_cell_text(ui, "All", COLOR_TEXT_MUTED);
-
-    ui.table_next_column();
-    ui.text("Squad Total");
-
-    ui.table_next_column();
-    render_right_aligned(
+    ui.same_line_with_spacing(0.0, 4.0);
+    if selectable_pill(
         ui,
-        &format_u64_thousands(total_target),
-        [0.95, 0.96, 0.98, 1.0],
-    );
-
-    ui.table_next_column();
-    render_right_aligned(ui, &format_u64_thousands(total_cleave), COLOR_TEXT_MUTED);
-
-    ui.table_next_column();
-    render_right_aligned(ui, &format_u64_thousands(total_breakbar), COLOR_TEXT_MUTED);
-}
-
-fn render_centered_cell_text(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
-    let text_w = ui.calc_text_size(text)[0];
-    let avail = ui.content_region_avail()[0];
-    if avail > text_w {
-        let cur = ui.cursor_pos();
-        ui.set_cursor_pos([cur[0] + (avail - text_w) * 0.5, cur[1]]);
+        "tab_deaths",
+        "Deaths & Mechanics",
+        *selected_tab == SummaryTab::Deaths,
+        false,
+    ) {
+        *selected_tab = SummaryTab::Deaths;
     }
-    ui.text_colored(color, text);
-}
-
-fn draw_cell_bar_slice(ui: &Ui<'_>, bar_end_x: f32, row_h: f32, color: [f32; 4]) {
-    let cur = ui.cursor_screen_pos();
-    let cell_w = ui.content_region_avail()[0];
-    let x0 = cur[0] - 4.0;
-    let x1 = cur[0] + cell_w + 4.0;
-    if bar_end_x <= x0 {
-        return;
-    }
-    let y0 = cur[1] - 2.0;
-    let y1 = cur[1] + row_h + 2.0;
-    ui.get_window_draw_list()
-        .add_rect([x0, y0], [bar_end_x.min(x1), y1], color)
-        .filled(true)
-        .build();
-}
-
-fn render_right_aligned(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
-    let tw = ui.calc_text_size(text)[0];
-    let avail = ui.content_region_avail()[0];
-    if avail > tw {
-        let cur = ui.cursor_pos();
-        ui.set_cursor_pos([cur[0] + avail - tw, cur[1]]);
-    }
-    ui.text_colored(color, text);
 }

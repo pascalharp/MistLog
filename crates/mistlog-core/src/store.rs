@@ -1895,6 +1895,7 @@ mod tests {
                 end_ms: 123_456,
                 breakbar_phase: false,
                 target_indices: vec![0],
+                sub_phases: Vec::new(),
                 players: vec![PlayerPhaseStats {
                     player_index: 0,
                     target_dps: 22_802,

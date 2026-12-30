@@ -1,6 +1,7 @@
 mod options;
 mod sidebar;
 mod summary;
+mod tab_dps;
 mod widgets;
 
 use std::sync::{Mutex, PoisonError};

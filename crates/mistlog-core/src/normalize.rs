@@ -314,12 +314,23 @@ fn build_phases(
                 })
                 .collect();
 
+            let mut sub_phases = Vec::new();
+            for &sub_idx in &phase.sub_phases {
+                if sub_idx != phase_idx
+                    && sub_idx < log.phases.len()
+                    && !sub_phases.contains(&sub_idx)
+                {
+                    sub_phases.push(sub_idx);
+                }
+            }
+
             PhaseSummary {
                 name: non_empty_or(phase.name.as_deref(), "Phase"),
                 start_ms: phase.start,
                 end_ms: phase.end,
                 breakbar_phase: phase.breakbar_phase,
                 target_indices,
+                sub_phases,
                 players,
             }
         })
@@ -934,5 +945,28 @@ mod tests {
             (hp - 89.9).abs() < 0.05,
             "expected ~89.9% remaining on Primordus, got {hp}"
         );
+    }
+
+    #[test]
+    fn normalizes_phase_sub_phases_and_filters_invalid_indices() {
+        let raw: JsonLog = serde_json::from_str(
+            r#"{
+                "name": "Harvest Temple CM",
+                "durationMS": 100000,
+                "phases": [
+                    { "name": "Full Fight", "start": 0, "end": 100000, "subPhases": [0, 1, 1, 2, 99] },
+                    { "name": "Jormag", "start": 0, "end": 50000, "subPhases": [1, 3, 3, 42] },
+                    { "name": "Primordus", "start": 50000, "end": 100000, "subPhases": null },
+                    { "name": "Jormag Breakbar", "start": 30000, "end": 35000, "breakbarPhase": true }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let report = normalize_json_log(&raw);
+        assert_eq!(report.phases[0].sub_phases, vec![1, 2]);
+        assert_eq!(report.phases[1].sub_phases, vec![3]);
+        assert_eq!(report.phases[2].sub_phases, [] as [usize; 0]);
+        assert_eq!(report.phases[3].sub_phases, [] as [usize; 0]);
     }
 }

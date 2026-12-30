@@ -147,6 +147,7 @@ impl RawLifecycleEvent {
 ///         end_ms: 20_000,
 ///         breakbar_phase: false,
 ///         target_indices: vec![],
+///         sub_phases: vec![],
 ///         players: vec![],
 ///     }],
 ///     mechanics: vec![],
@@ -552,6 +553,7 @@ mod tests {
                     end_ms: 100_000,
                     breakbar_phase: false,
                     target_indices: vec![0],
+                    sub_phases: Vec::new(),
                     players: vec![
                         stats(
                             0,
@@ -600,6 +602,7 @@ mod tests {
                     end_ms: 60_000,
                     breakbar_phase: false,
                     target_indices: vec![0],
+                    sub_phases: Vec::new(),
                     players: Vec::new(),
                 },
             ],
@@ -774,6 +777,7 @@ mod tests {
                 end_ms: 60_000,
                 breakbar_phase: false,
                 target_indices: vec![0],
+                sub_phases: Vec::new(),
                 players: Vec::new(),
             },
             PhaseSummary {
@@ -782,6 +786,7 @@ mod tests {
                 end_ms: 120_000,
                 breakbar_phase: false,
                 target_indices: vec![0],
+                sub_phases: Vec::new(),
                 players: Vec::new(),
             },
         ];

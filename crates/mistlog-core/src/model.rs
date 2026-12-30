@@ -7,7 +7,7 @@ use crate::constants::{
     COLOR_RANGER, COLOR_REVENANT, COLOR_THIEF, COLOR_UNKNOWN, COLOR_WARRIOR,
 };
 
-pub const CACHE_SCHEMA_VERSION: u32 = 5;
+pub const CACHE_SCHEMA_VERSION: u32 = 6;
 
 /// Typed Guild Wars 2 core profession or elite specialization (including *Visions of Eternity*).
 ///
@@ -361,6 +361,7 @@ pub struct PhaseSummary {
     pub end_ms: i64,
     pub breakbar_phase: bool,
     pub target_indices: Vec<usize>,
+    pub sub_phases: Vec<usize>,
     pub players: Vec<PlayerPhaseStats>,
 }
 

@@ -462,6 +462,10 @@ fn render_display_and_html_section(ui: &Ui<'_>, cfg: &AppConfig) {
         &mut next.show_dps_bars,
     );
     changed |= ui.checkbox(
+        "Show account names instead of character names",
+        &mut next.show_account_names,
+    );
+    changed |= ui.checkbox(
         "Open HTML reports and uploads in browser automatically",
         &mut next.open_after_generate,
     );

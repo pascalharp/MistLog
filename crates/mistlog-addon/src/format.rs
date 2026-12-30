@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use mistlog_core::{CachedOutcome, LogTimestamp};
+use mistlog_core::{CachedOutcome, LogTimestamp, PhaseSummary};
 
 pub fn format_compact_time(ts: Option<LogTimestamp>, modified_unix_secs: u64) -> String {
     if let Some(t) = ts {
@@ -106,6 +106,83 @@ pub fn outcome_sort_key(outcome: Option<&CachedOutcome>) -> f32 {
     }
 }
 
+/// Formats a phase's duration and `[start - end]` fight window, e.g. `1:12 (0:45 - 1:57)`.
+pub fn format_phase_range(start_ms: i64, end_ms: i64) -> String {
+    let start = u64::try_from(start_ms.max(0)).unwrap_or(0);
+    let end = u64::try_from(end_ms.max(0)).unwrap_or(0);
+    let dur = end.saturating_sub(start);
+    format!(
+        "{} ({} - {})",
+        format_duration_mmss(dur),
+        format_duration_mmss(start),
+        format_duration_mmss(end)
+    )
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhaseBarRows {
+    pub row1: Vec<usize>,
+    pub row2: Vec<usize>,
+    pub active_row1: usize,
+}
+
+/// Computes Elite Insights' 2-level phase bar rows from normalized `PhaseSummary` data.
+///
+/// Row 1 contains `Full Fight` (`0`) followed by `phases[0].sub_phases` (falling back to all
+/// non-breakbar phases when `sub_phases` is empty). Row 2 contains child `sub_phases` of the
+/// active top-level phase when present.
+pub fn compute_phase_rows(phases: &[PhaseSummary], selected_idx: usize) -> PhaseBarRows {
+    if phases.len() <= 1 {
+        return PhaseBarRows::default();
+    }
+
+    let mut row1 = vec![0usize];
+    if phases[0].sub_phases.is_empty() {
+        for (idx, phase) in phases.iter().enumerate().skip(1) {
+            if !phase.breakbar_phase {
+                row1.push(idx);
+            }
+        }
+    } else {
+        for &idx in &phases[0].sub_phases {
+            if idx > 0 && idx < phases.len() && !row1.contains(&idx) {
+                row1.push(idx);
+            }
+        }
+    }
+
+    let active_row1 = if selected_idx < phases.len() && row1.contains(&selected_idx) {
+        selected_idx
+    } else {
+        row1.iter()
+            .copied()
+            .filter(|&parent_idx| parent_idx != 0)
+            .find(|&parent_idx| {
+                phases
+                    .get(parent_idx)
+                    .is_some_and(|p| p.sub_phases.contains(&selected_idx))
+            })
+            .unwrap_or(0)
+    };
+
+    let mut row2 = Vec::new();
+    if active_row1 != 0
+        && let Some(parent) = phases.get(active_row1)
+    {
+        for &idx in &parent.sub_phases {
+            if idx != active_row1 && idx < phases.len() && !row2.contains(&idx) {
+                row2.push(idx);
+            }
+        }
+    }
+
+    PhaseBarRows {
+        row1,
+        row2,
+        active_row1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use mistlog_core::EncounterMode;
@@ -204,5 +281,63 @@ mod tests {
             format_local_file_url(unix),
             "file:///home/ph/report%20%231%252.html"
         );
+    }
+
+    fn make_phase(name: &str, breakbar_phase: bool, sub_phases: Vec<usize>) -> PhaseSummary {
+        PhaseSummary {
+            name: name.to_owned(),
+            start_ms: 0,
+            end_ms: 10_000,
+            breakbar_phase,
+            target_indices: Vec::new(),
+            sub_phases,
+            players: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn format_phase_range_formats_duration_and_bounds() {
+        assert_eq!(format_phase_range(45_000, 117_000), "1:12 (0:45 - 1:57)");
+        assert_eq!(format_phase_range(-5_000, 30_000), "0:30 (0:00 - 0:30)");
+        assert_eq!(format_phase_range(60_000, 10_000), "0:00 (1:00 - 0:10)");
+    }
+
+    #[test]
+    fn compute_phase_rows_hides_single_phase_and_resolves_two_level_hierarchy() {
+        let single = vec![make_phase("Full Fight", false, Vec::new())];
+        assert_eq!(compute_phase_rows(&single, 0), PhaseBarRows::default());
+
+        let nested = vec![
+            make_phase("Full Fight", false, vec![1, 2]),
+            make_phase("Jormag", false, vec![3]),
+            make_phase("Primordus", false, Vec::new()),
+            make_phase("Jormag Breakbar", true, Vec::new()),
+        ];
+
+        let full = compute_phase_rows(&nested, 0);
+        assert_eq!(full.row1, vec![0, 1, 2]);
+        assert_eq!(full.row2, [] as [usize; 0]);
+        assert_eq!(full.active_row1, 0);
+
+        let jormag = compute_phase_rows(&nested, 1);
+        assert_eq!(jormag.row1, vec![0, 1, 2]);
+        assert_eq!(jormag.row2, vec![3]);
+        assert_eq!(jormag.active_row1, 1);
+
+        let child = compute_phase_rows(&nested, 3);
+        assert_eq!(child.row1, vec![0, 1, 2]);
+        assert_eq!(child.row2, vec![3]);
+        assert_eq!(child.active_row1, 1);
+
+        let fallback = vec![
+            make_phase("Full Fight", false, Vec::new()),
+            make_phase("Phase 1", false, Vec::new()),
+            make_phase("Breakbar 1", true, Vec::new()),
+            make_phase("Phase 2", false, Vec::new()),
+        ];
+        let fb_rows = compute_phase_rows(&fallback, 3);
+        assert_eq!(fb_rows.row1, vec![0, 1, 3]);
+        assert_eq!(fb_rows.row2, [] as [usize; 0]);
+        assert_eq!(fb_rows.active_row1, 3);
     }
 }

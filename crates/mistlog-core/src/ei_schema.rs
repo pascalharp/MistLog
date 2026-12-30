@@ -195,6 +195,8 @@ pub struct JsonPhase {
     pub secondary_targets: Vec<usize>,
     #[serde(deserialize_with = "de_target_priorities")]
     pub target_priorities: HashMap<usize, String>,
+    #[serde(deserialize_with = "de_null_default")]
+    pub sub_phases: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

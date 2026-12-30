@@ -685,3 +685,42 @@ pub fn section_header(ui: &Ui<'_>, title: &str) {
     ui.dummy([0.0, 3.0]);
     ui.text_colored(COLOR_ACCENT_HOVER, title);
 }
+
+/// Renders a compact pill/tab button supporting selected and subtle parent-selected states.
+pub fn selectable_pill(
+    ui: &Ui<'_>,
+    id: &str,
+    label: &str,
+    selected: bool,
+    subtle_parent: bool,
+) -> bool {
+    let btn_label = format!("{label}##{id}");
+    if selected {
+        with_button_colors(
+            ui,
+            COLOR_ACCENT,
+            COLOR_ACCENT_HOVER,
+            COLOR_ACCENT,
+            [1.0, 1.0, 1.0, 1.0],
+            || ui.button(&btn_label),
+        )
+    } else if subtle_parent {
+        with_button_colors(
+            ui,
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.35],
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.50],
+            COLOR_ACCENT,
+            [0.95, 0.96, 0.98, 1.0],
+            || ui.button(&btn_label),
+        )
+    } else {
+        with_button_colors(
+            ui,
+            COLOR_MUTED_BTN,
+            COLOR_MUTED_BTN_HOVER,
+            COLOR_MUTED_BTN,
+            COLOR_TEXT_MUTED,
+            || ui.button(&btn_label),
+        )
+    }
+}
