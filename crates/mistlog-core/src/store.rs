@@ -2212,4 +2212,163 @@ mod tests {
             Err(MistLogError::StoreClosed)
         ));
     }
+
+    #[test]
+    fn rescan_prunes_deleted_files_cascades_players_and_unlinks_html() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let keep_path = logs_dir.join("VG/20261201-200000.zevtc");
+        let gone_path = logs_dir.join("VG/20261202-200000.zevtc");
+        write_zevtc(&keep_path, 15438, 128);
+        write_zevtc(&gone_path, 15438, 128);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        store.rescan(&logs_dir).unwrap();
+        let scanned = scan_logs_dir(&logs_dir).unwrap();
+        let gone_key = store
+            .put_report(
+                &scanned[0],
+                &sample_report("Vale Guardian", EncounterMode::Normal, false, Some(60.0)),
+            )
+            .unwrap();
+        let html_src = dir.path().join("gone.html");
+        fs::write(&html_src, b"<html>gone</html>").unwrap();
+        let html_path = store.put_html_file(&gone_key, &html_src).unwrap();
+        assert!(html_path.exists());
+
+        fs::remove_file(&gone_path).unwrap();
+        let stats = store.rescan(&logs_dir).unwrap();
+        assert_eq!(stats.pruned_missing, 1);
+        assert_eq!(stats.reused_cached, 1);
+        assert_eq!(stats.total_entries, 1);
+        assert!(!html_path.exists());
+
+        let player_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM log_players WHERE log_key = ?1",
+                params![gone_key.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(player_count, 0);
+    }
+
+    #[test]
+    fn index_single_file_carries_over_pin_and_upload_links_on_in_place_update() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let log_path = logs_dir.join("HT/20261202-230138.zevtc");
+        write_zevtc(&log_path, 43488, 128);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        let first = store
+            .index_single_file(&logs_dir, &log_path)
+            .unwrap()
+            .unwrap();
+        assert!(store.set_pinned(&first.key, true).unwrap());
+        assert!(
+            store
+                .set_dps_report_url(&first.key, Some("https://dps.report/ht"))
+                .unwrap()
+        );
+        assert!(store.set_wingman_imported(&first.key, true).unwrap());
+
+        // Overwrite the same rel_path with a different size so CacheKey changes.
+        write_zevtc(&log_path, 43488, 512);
+        let updated = store
+            .index_single_file(&logs_dir, &log_path)
+            .unwrap()
+            .unwrap();
+        assert_ne!(updated.key, first.key);
+        assert!(updated.pinned);
+        assert_eq!(
+            updated.dps_report_url.as_deref(),
+            Some("https://dps.report/ht")
+        );
+        assert!(updated.wingman_imported);
+        assert_eq!(store.stats().unwrap().total_logs, 1);
+    }
+
+    #[test]
+    fn update_limits_immediately_trims_reports_and_html_preserving_metadata_and_scripts() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        write_zevtc(&logs_dir.join("HT/20261201-200000.zevtc"), 43488, 128);
+        write_zevtc(&logs_dir.join("HT/20261202-200000.zevtc"), 43488, 128);
+        write_zevtc(&logs_dir.join("HT/20261203-200000.zevtc"), 43488, 128);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        store.rescan(&logs_dir).unwrap();
+        let scanned = scan_logs_dir(&logs_dir).unwrap();
+        let k1 = store
+            .put_report(
+                &scanned[2],
+                &sample_report("HT 1", EncounterMode::Challenge, false, Some(70.0)),
+            )
+            .unwrap();
+        let k2 = store
+            .put_report(
+                &scanned[1],
+                &sample_report("HT 2", EncounterMode::Challenge, false, Some(50.0)),
+            )
+            .unwrap();
+        let k3 = store
+            .put_report(
+                &scanned[0],
+                &sample_report("HT 3", EncounterMode::Challenge, true, None),
+            )
+            .unwrap();
+
+        let script = store.scripts_dir().join("ei.css");
+        fs::write(&script, b"body{}").unwrap();
+        let h1_src = dir.path().join("h1.html");
+        let h2_src = dir.path().join("h2.html");
+        fs::write(&h1_src, vec![b'x'; 60]).unwrap();
+        fs::write(&h2_src, vec![b'y'; 60]).unwrap();
+        let h1 = store.put_html_file(&k1, &h1_src).unwrap();
+        let h2 = store.put_html_file(&k2, &h2_src).unwrap();
+
+        store
+            .update_limits(StoreLimits {
+                report_max_entries: 1,
+                report_max_bytes: 50 * 1024 * 1024,
+                html_max_bytes: 70,
+            })
+            .unwrap();
+
+        assert!(store.get_report(&k1).unwrap().is_none());
+        assert!(store.get_report(&k2).unwrap().is_none());
+        assert!(store.get_report(&k3).unwrap().is_some());
+        assert_eq!(store.stats().unwrap().report_cache_count, 1);
+        assert_eq!(store.stats().unwrap().total_logs, 3);
+        assert_eq!(
+            store
+                .get_entry(&logs_dir, &k1)
+                .unwrap()
+                .unwrap()
+                .outcome
+                .unwrap()
+                .wipe_hp_percent,
+            Some(70.0)
+        );
+        assert!(!h1.exists());
+        assert!(h2.exists());
+        assert!(script.exists());
+    }
 }
