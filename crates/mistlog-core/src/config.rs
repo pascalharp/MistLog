@@ -84,6 +84,7 @@ pub struct AppConfig {
     pub dps_report_user_token: Option<String>,
     pub show_account_names: bool,
     pub show_extended_boons: bool,
+    pub show_dps_bars: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -109,6 +110,7 @@ impl fmt::Debug for AppConfig {
             .field("dps_report_user_token", &token)
             .field("show_account_names", &self.show_account_names)
             .field("show_extended_boons", &self.show_extended_boons)
+            .field("show_dps_bars", &self.show_dps_bars)
             .finish()
     }
 }
@@ -135,6 +137,7 @@ impl Default for AppConfig {
             dps_report_user_token: None,
             show_account_names: false,
             show_extended_boons: false,
+            show_dps_bars: false,
         }
     }
 }
@@ -245,6 +248,7 @@ mod tests {
         assert_eq!(cfg.dps_report_user_token, None);
         assert!(!cfg.show_account_names);
         assert!(!cfg.show_extended_boons);
+        assert!(!cfg.show_dps_bars);
     }
 
     #[test]
@@ -322,6 +326,7 @@ mod tests {
         assert_eq!(cfg.max_backlog_parse_count, 50);
         assert!(!cfg.auto_parse_categories.wvw);
         assert!(cfg.auto_parse_categories.raids);
+        assert!(!cfg.show_dps_bars);
     }
 
     #[test]

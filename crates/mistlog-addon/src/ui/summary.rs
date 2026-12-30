@@ -325,7 +325,7 @@ fn render_body(
     if let Some(report) = snap.active_report.as_deref()
         && !is_parsing_this
     {
-        render_dps_table(ui, state, report);
+        render_dps_table(ui, state, report, snap.config.show_dps_bars);
         return;
     }
 
@@ -635,7 +635,12 @@ fn bar_metric_value(stats: &PlayerPhaseStats, sort_col: usize, targetless: bool)
     }
 }
 
-fn render_dps_table(ui: &Ui<'_>, state: &mut SummaryUiState, report: &CompactReport) {
+fn render_dps_table(
+    ui: &Ui<'_>,
+    state: &mut SummaryUiState,
+    report: &CompactReport,
+    show_dps_bars: bool,
+) {
     let Some(phase0) = report.phases.first() else {
         render_centered_message(ui, "No combat phase data available in this report.", None);
         return;
@@ -645,44 +650,16 @@ fn render_dps_table(ui: &Ui<'_>, state: &mut SummaryUiState, report: &CompactRep
     let table_x0 = ui.cursor_screen_pos()[0];
     let table_w = ui.content_region_avail()[0].max(1.0);
 
-    let flags = TableFlags::SORTABLE | TableFlags::BORDERS_INNER_H | TableFlags::SCROLL_Y;
+    let mut flags = TableFlags::SORTABLE | TableFlags::BORDERS_INNER_H | TableFlags::SCROLL_Y;
+    if !show_dps_bars {
+        flags |= TableFlags::ROW_BG;
+    }
     let Some(_table) = ui.begin_table_with_flags("##mistlog_dps_table", 5, flags) else {
         return;
     };
 
     ui.table_setup_scroll_freeze(0, 1);
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Sub",
-        flags: TableColumnFlags::WIDTH_FIXED,
-        init_width_or_weight: 36.0,
-        ..TableColumnSetup::new("Sub")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Player",
-        flags: TableColumnFlags::WIDTH_STRETCH,
-        init_width_or_weight: 1.0,
-        ..TableColumnSetup::new("Player")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Target DPS",
-        flags: TableColumnFlags::WIDTH_FIXED
-            | TableColumnFlags::DEFAULT_SORT
-            | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 90.0,
-        ..TableColumnSetup::new("Target DPS")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Cleave",
-        flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
-        ..TableColumnSetup::new("Cleave")
-    });
-    ui.table_setup_column_with(TableColumnSetup {
-        name: "Breakbar",
-        flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
-        ..TableColumnSetup::new("Breakbar")
-    });
+    setup_dps_table_columns(ui);
     ui.table_headers_row();
 
     if let Some(specs_mut) = ui.table_sort_specs_mut() {
@@ -733,8 +710,10 @@ fn render_dps_table(ui: &Ui<'_>, state: &mut SummaryUiState, report: &CompactRep
         total_cleave = total_cleave.saturating_add(u64::from(st.all_dps));
         total_breakbar = total_breakbar.saturating_add(bb);
 
-        let pct = (bar_metric_value(st, sort_col, targetless) / max_metric).clamp(0.0, 1.0);
-        let bar_end_x = table_x0 + table_w * pct;
+        let bar_end_x = show_dps_bars.then(|| {
+            let pct = (bar_metric_value(st, sort_col, targetless) / max_metric).clamp(0.0, 1.0);
+            table_x0 + table_w * pct
+        });
         let is_self = !report.encounter.recorded_by.is_empty()
             && player
                 .name
@@ -745,28 +724,69 @@ fn render_dps_table(ui: &Ui<'_>, state: &mut SummaryUiState, report: &CompactRep
     render_dps_total_row(ui, total_target, total_cleave, total_breakbar);
 }
 
+fn setup_dps_table_columns(ui: &Ui<'_>) {
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Sub",
+        flags: TableColumnFlags::WIDTH_FIXED,
+        init_width_or_weight: 36.0,
+        ..TableColumnSetup::new("Sub")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Player",
+        flags: TableColumnFlags::WIDTH_STRETCH,
+        init_width_or_weight: 1.0,
+        ..TableColumnSetup::new("Player")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Target DPS",
+        flags: TableColumnFlags::WIDTH_FIXED
+            | TableColumnFlags::DEFAULT_SORT
+            | TableColumnFlags::PREFER_SORT_DESCENDING,
+        init_width_or_weight: 90.0,
+        ..TableColumnSetup::new("Target DPS")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Cleave",
+        flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
+        init_width_or_weight: 80.0,
+        ..TableColumnSetup::new("Cleave")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Breakbar",
+        flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
+        init_width_or_weight: 80.0,
+        ..TableColumnSetup::new("Breakbar")
+    });
+}
+
 fn render_dps_row(
     ui: &Ui<'_>,
     player: &mistlog_core::PlayerInfo,
     st: &PlayerPhaseStats,
     breakbar: u64,
-    bar_end_x: f32,
+    bar_end_x: Option<f32>,
     is_self: bool,
 ) {
-    let rgb = player.profession.color_rgb();
-    let bar_color = [rgb[0], rgb[1], rgb[2], 0.25];
+    let bar = bar_end_x.map(|end_x| {
+        let rgb = player.profession.color_rgb();
+        (end_x, [rgb[0], rgb[1], rgb[2], 0.25])
+    });
 
     ui.table_next_row();
 
     // Col 0: Sub
     ui.table_next_column();
     let row_h = ui.frame_height().max(20.0);
-    draw_cell_bar_slice(ui, bar_end_x, row_h, bar_color);
+    if let Some((end_x, bar_color)) = bar {
+        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+    }
     render_centered_cell_text(ui, &player.group.to_string(), COLOR_TEXT_MUTED);
 
     // Col 1: Spec icon + Player name
     ui.table_next_column();
-    draw_cell_bar_slice(ui, bar_end_x, row_h, bar_color);
+    if let Some((end_x, bar_color)) = bar {
+        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+    }
     if let Some(tex_id) = profession_texture(&player.profession) {
         Image::new(tex_id, SPEC_ICON_SIZE).build(ui);
         ui.same_line_with_spacing(0.0, 5.0);
@@ -790,7 +810,9 @@ fn render_dps_row(
 
     // Col 2: Target DPS
     ui.table_next_column();
-    draw_cell_bar_slice(ui, bar_end_x, row_h, bar_color);
+    if let Some((end_x, bar_color)) = bar {
+        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+    }
     render_right_aligned(
         ui,
         &format_u64_thousands(u64::from(st.target_dps)),
@@ -799,7 +821,9 @@ fn render_dps_row(
 
     // Col 3: Cleave DPS
     ui.table_next_column();
-    draw_cell_bar_slice(ui, bar_end_x, row_h, bar_color);
+    if let Some((end_x, bar_color)) = bar {
+        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+    }
     render_right_aligned(
         ui,
         &format_u64_thousands(u64::from(st.all_dps)),
@@ -808,7 +832,9 @@ fn render_dps_row(
 
     // Col 4: Breakbar
     ui.table_next_column();
-    draw_cell_bar_slice(ui, bar_end_x, row_h, bar_color);
+    if let Some((end_x, bar_color)) = bar {
+        draw_cell_bar_slice(ui, end_x, row_h, bar_color);
+    }
     render_right_aligned(ui, &format_u64_thousands(breakbar), COLOR_TEXT_MUTED);
 }
 

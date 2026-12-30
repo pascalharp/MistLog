@@ -127,6 +127,9 @@ pub fn render_options(ui: &Ui<'_>) {
         render_auto_parse_section(ui, &snap.config);
         ui.separator();
 
+        render_display_section(ui, &snap.config);
+        ui.separator();
+
         render_limits_and_cache_section(ui, snap, draft);
         ui.separator();
 
@@ -338,6 +341,15 @@ fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig) {
     changed |= ui.checkbox("Other", &mut cats.other);
 
     if changed {
+        send_command(EngineCommand::ApplyConfig(next));
+    }
+}
+
+fn render_display_section(ui: &Ui<'_>, cfg: &AppConfig) {
+    ui.text("Display (saves immediately)");
+
+    let mut next = cfg.clone();
+    if ui.checkbox("Show DPS background bars in table", &mut next.show_dps_bars) {
         send_command(EngineCommand::ApplyConfig(next));
     }
 }
