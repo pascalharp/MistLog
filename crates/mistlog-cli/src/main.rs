@@ -8,11 +8,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use mistlog_core::constants::ADDON_NAME;
 use mistlog_core::{
-    AppConfig, ArchiveFilter, ArchiveIndex, CacheKey, DEFAULT_MECHANIC_WINDOW_MS,
-    DEFAULT_WIPE_TRIAGE_INCIDENTS, EiManager, EiRunner, EiRuntimeStatus, EncounterCategory,
-    LogEntry, LogFormat, LogParser, ReportCache, TriageIncidentKind, parse_and_normalize_file,
-    phase_mechanic_counts, phase_subgroup_boons, phase_wipe_triage, resolve_logs_dir,
-    scan_logs_dir,
+    AppConfig, ArchiveFilter, CacheKey, DEFAULT_MECHANIC_WINDOW_MS, DEFAULT_WIPE_TRIAGE_INCIDENTS,
+    EiManager, EiRunner, EiRuntimeStatus, EncounterCategory, LogEntry, LogFormat, LogParser,
+    MistLogStore, StoreLimits, TriageIncidentKind, parse_and_normalize_file, phase_mechanic_counts,
+    phase_subgroup_boons, phase_wipe_triage, resolve_logs_dir, scan_logs_dir,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -59,14 +58,14 @@ async fn main() -> Result<()> {
             let key = args
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("usage: inspect <cache_dir> <key>"))?;
-            run_inspect(cache_dir, &key)?;
+            run_inspect(&cache_dir, &key)?;
         }
         Some("cache-list") => {
             let cache_dir = PathBuf::from(
                 args.next()
                     .ok_or_else(|| anyhow::anyhow!("usage: cache-list <cache_dir>"))?,
             );
-            run_cache_list(cache_dir)?;
+            run_cache_list(&cache_dir)?;
         }
         Some("archive-scan") => {
             let logs_dir =
@@ -107,19 +106,46 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_archive_scan(logs_dir: &Path, index_path: Option<&Path>) -> Result<()> {
-    let mut index = match index_path {
-        Some(path) => ArchiveIndex::open(path.to_path_buf())?,
-        None => ArchiveIndex::empty(PathBuf::from("archive_index.bin")),
+fn open_cli_store(cache_dir: &Path) -> Result<MistLogStore> {
+    let cfg = AppConfig::default();
+    let db_path = cache_dir.join("mistlog.db");
+    Ok(MistLogStore::open(
+        db_path,
+        cache_dir,
+        StoreLimits::from_config(&cfg),
+    )?)
+}
+
+fn open_ephemeral_store() -> Result<MistLogStore> {
+    let cfg = AppConfig::default();
+    let cache_root = std::env::temp_dir().join("mistlog-cli-cache");
+    Ok(MistLogStore::open_in_memory(
+        &cache_root,
+        StoreLimits::from_config(&cfg),
+    )?)
+}
+
+fn run_archive_scan(logs_dir: &Path, db_path: Option<&Path>) -> Result<()> {
+    let cfg = AppConfig::default();
+    let mut store = match db_path {
+        Some(path) => {
+            let cache_root = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("cache");
+            MistLogStore::open(
+                path.to_path_buf(),
+                &cache_root,
+                StoreLimits::from_config(&cfg),
+            )?
+        }
+        None => open_ephemeral_store()?,
     };
 
     let started = Instant::now();
-    let stats = index.rescan(logs_dir)?;
+    let stats = store.rescan(logs_dir)?;
     let elapsed_ms = started.elapsed().as_millis();
-
-    if index_path.is_some() {
-        index.save()?;
-    }
+    let entries = store.entries(Some(logs_dir))?;
 
     println!(
         "Archive scan complete in {elapsed_ms} ms: total={}, new={}, reused={}, pruned={}, unreadable={}",
@@ -131,7 +157,7 @@ fn run_archive_scan(logs_dir: &Path, index_path: Option<&Path>) -> Result<()> {
     );
 
     let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
-    for entry in index.entries() {
+    for entry in &entries {
         *by_category.entry(entry.category.to_string()).or_insert(0) += 1;
     }
     if !by_category.is_empty() {
@@ -142,7 +168,7 @@ fn run_archive_scan(logs_dir: &Path, index_path: Option<&Path>) -> Result<()> {
     }
 
     println!("Newest entries (up to 20):");
-    for entry in index.entries().iter().take(20) {
+    for entry in entries.iter().take(20) {
         let ts = entry
             .timestamp
             .map_or_else(|| "unknown-time".to_owned(), |t| t.to_string());
@@ -184,13 +210,13 @@ fn run_archive_dry_run(args: &[String]) -> Result<()> {
         i += 2;
     }
 
-    let mut index = ArchiveIndex::empty(PathBuf::from("archive_index.bin"));
-    let _ = index.rescan(&logs_dir)?;
+    let mut store = open_ephemeral_store()?;
+    let _ = store.rescan(&logs_dir)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
-    let plan = index.build_cleanup_plan(&logs_dir, &filter, now)?;
+    let plan = store.build_cleanup_plan(&logs_dir, &filter, now)?;
     let total_mb = plan.total_bytes as f64 / (1024.0 * 1024.0);
     println!(
         "Dry-run cleanup: matched={} ({total_mb:.2} MB), skipped_pinned={}, skipped_outside_root={}",
@@ -456,56 +482,66 @@ fn run_normalize(json_path: PathBuf, cache_dir: Option<PathBuf>) -> Result<()> {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
+        let rel_path = json_path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let entry = LogEntry {
             path: json_path,
+            rel_path,
             boss_folder: None,
             timestamp: None,
             modified_unix_secs: modified,
             size_bytes: meta.len(),
             format: LogFormat::Evtc,
         };
-        let key = CacheKey::from_log_entry(&entry);
-        let cfg = AppConfig::default();
-        let mut cache = ReportCache::open(dir, cfg.cache_max_entries, cfg.cache_max_mb)?;
-        cache.put(&key, &entry, &report)?;
+        let mut store = open_cli_store(&dir)?;
+        let key = store.put_report(&entry, &report)?;
         println!("Cached as key: {}", key.as_str());
     }
 
     Ok(())
 }
 
-fn run_inspect(cache_dir: PathBuf, raw_key: &str) -> Result<()> {
-    let cfg = AppConfig::default();
-    let mut cache = ReportCache::open(cache_dir, cfg.cache_max_entries, cfg.cache_max_mb)?;
+fn run_inspect(cache_dir: &Path, raw_key: &str) -> Result<()> {
+    let mut store = open_cli_store(cache_dir)?;
     let key: CacheKey = raw_key.parse()?;
-    let report = cache
-        .get(&key)?
+    let report = store
+        .get_report(&key)?
         .ok_or_else(|| anyhow::anyhow!("cache entry not found: {key}"))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
-fn run_cache_list(cache_dir: PathBuf) -> Result<()> {
-    let cfg = AppConfig::default();
-    let cache = ReportCache::open(cache_dir, cfg.cache_max_entries, cfg.cache_max_mb)?;
-    let entries = cache.list_entries();
-    println!("Cached report(s): {}", entries.len());
+fn run_cache_list(cache_dir: &Path) -> Result<()> {
+    let store = open_cli_store(cache_dir)?;
+    let stats = store.stats()?;
+    let entries = store.entries(None)?;
+    println!(
+        "Indexed log(s): {} | Cached report(s): {} ({} B) | HTML: {} ({} B)",
+        stats.total_logs,
+        stats.report_cache_count,
+        stats.report_cache_bytes,
+        stats.html_cache_count,
+        stats.html_cache_bytes
+    );
     for entry in entries {
-        let outcome = if entry.success {
-            "KILL".to_owned()
-        } else {
-            entry
-                .wipe_hp_percent
-                .map_or_else(|| "WIPE".to_owned(), |hp| format!("WIPE {hp:.1}%"))
-        };
+        let outcome = entry.outcome.as_ref().map_or_else(
+            || "UNPARSED".to_owned(),
+            |o| {
+                if o.success {
+                    format!("KILL [{:?}]", o.mode)
+                } else {
+                    o.wipe_hp_percent.map_or_else(
+                        || format!("WIPE [{:?}]", o.mode),
+                        |hp| format!("WIPE {hp:.1}% [{:?}]", o.mode),
+                    )
+                }
+            },
+        );
         let url = entry.dps_report_url.as_deref().unwrap_or("-");
         println!(
-            "  {} | {} [{:?}] {outcome} | {} B | dps.report={url} | wingman={}",
-            entry.key,
-            entry.encounter_name,
-            entry.mode,
-            entry.payload_bytes,
-            entry.wingman_imported
+            "  {} | {} | {outcome} | dps.report={url} | wingman={}",
+            entry.key, entry.boss_name, entry.wingman_imported
         );
     }
     Ok(())
