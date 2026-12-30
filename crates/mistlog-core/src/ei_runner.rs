@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::fs;
@@ -17,6 +18,8 @@ use crate::parser::{LogParser, RawJsonOutput};
 static NEXT_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
 
 const PROCESSED_PREFIX: &str = "Processed - ";
+const DEFAULT_FAST_JSON_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_LOCAL_HTML_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EiConfMode {
@@ -119,6 +122,8 @@ pub struct EiRunner {
     executable: PathBuf,
     work_root: PathBuf,
     memory_limit_mb: u64,
+    fast_json_timeout: Duration,
+    local_html_timeout: Duration,
     semaphore: Arc<Semaphore>,
 }
 
@@ -134,8 +139,18 @@ impl EiRunner {
             executable,
             work_root,
             memory_limit_mb,
+            fast_json_timeout: DEFAULT_FAST_JSON_TIMEOUT,
+            local_html_timeout: DEFAULT_LOCAL_HTML_TIMEOUT,
             semaphore: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// Overrides the per-invocation timeouts for fast JSON and offline HTML runs.
+    #[must_use]
+    pub fn with_timeouts(mut self, fast_json: Duration, local_html: Duration) -> Self {
+        self.fast_json_timeout = fast_json;
+        self.local_html_timeout = local_html;
+        self
     }
 
     /// Generates a local Elite Insights HTML report for `log_path` inside `out_dir`.
@@ -175,7 +190,14 @@ impl EiRunner {
         }
 
         let result = match self
-            .run_once(log_path, &conf_path, &conf_dir, "html", cancel)
+            .run_once(
+                log_path,
+                &conf_path,
+                &conf_dir,
+                "html",
+                self.local_html_timeout,
+                cancel,
+            )
             .await
         {
             Ok(artifacts) => match artifacts.output_path.file_name() {
@@ -210,6 +232,7 @@ impl EiRunner {
         conf_path: &Path,
         out_dir: &Path,
         expected_ext: &str,
+        timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<RunArtifacts> {
         let _permit = tokio::select! {
@@ -231,6 +254,13 @@ impl EiRunner {
         let child = cmd.spawn()?;
         let output = tokio::select! {
             () = cancel.cancelled() => return Err(MistLogError::Cancelled),
+            () = tokio::time::sleep(timeout) => {
+                return Err(MistLogError::EiProcessFailed {
+                    exit_code: None,
+                    reason: "Timeout".to_owned(),
+                    stderr: format!("GW2EICLI timed out after {}s", timeout.as_secs()),
+                });
+            }
             res = child.wait_with_output() => res?,
         };
 
@@ -305,7 +335,14 @@ impl LogParser for EiRunner {
             }
 
             let artifacts = match self
-                .run_once(log_path, &conf_path, &temp_dir, "json", cancel)
+                .run_once(
+                    log_path,
+                    &conf_path,
+                    &temp_dir,
+                    "json",
+                    self.fast_json_timeout,
+                    cancel,
+                )
                 .await
             {
                 Ok(artifacts) => artifacts,
@@ -649,6 +686,33 @@ printf 'Processed - {"fileName":"sample.zevtc","parsed":true,"reason":"NotApplic
             .await
             .unwrap_err();
         assert!(matches!(err, MistLogError::EiProcessFailed { .. }));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_times_out_stalled_subprocess_and_cleans_work_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let log_file = dir.path().join("stalled.zevtc");
+        fs::write(&log_file, b"stub").unwrap();
+
+        let stalled_cli = dir.path().join("stalled-ei.sh");
+        fs::write(&stalled_cli, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&stalled_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = EiRunner::new(stalled_cli, work_dir.clone(), 2048)
+            .with_timeouts(Duration::from_millis(150), Duration::from_millis(150));
+        let err = runner
+            .parse_to_raw_json(&log_file, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MistLogError::EiProcessFailed { ref reason, .. } if reason == "Timeout"
+        ));
         assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
     }
 }
