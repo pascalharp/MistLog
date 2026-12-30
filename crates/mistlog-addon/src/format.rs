@@ -83,19 +83,6 @@ pub fn format_banner_outcome(
     }
 }
 
-/// Formats compact inline down/death status tags for a player row.
-/// Returns `Some((label, is_dead))` when `downs > 0 || deaths > 0`.
-pub fn format_down_death_tag(downs: u32, deaths: u32) -> Option<(String, bool)> {
-    match (downs, deaths) {
-        (0, 0) => None,
-        (d, 0) => Some((format!("{d} down"), false)),
-        (0, 1) => Some(("dead".to_owned(), true)),
-        (0, k) => Some((format!("{k} dead"), true)),
-        (d, 1) => Some((format!("{d} down, dead"), true)),
-        (d, k) => Some((format!("{d} down, {k} dead"), true)),
-    }
-}
-
 /// Converts a local filesystem path into a browser-compatible `file://` URL.
 pub fn format_local_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
@@ -297,25 +284,6 @@ mod tests {
             "WIPE - Purification 2"
         );
         assert_eq!(format_banner_outcome(false, None, None), "WIPE");
-
-        assert_eq!(format_down_death_tag(0, 0), None);
-        assert_eq!(
-            format_down_death_tag(1, 0),
-            Some(("1 down".to_owned(), false))
-        );
-        assert_eq!(format_down_death_tag(0, 1), Some(("dead".to_owned(), true)));
-        assert_eq!(
-            format_down_death_tag(0, 2),
-            Some(("2 dead".to_owned(), true))
-        );
-        assert_eq!(
-            format_down_death_tag(2, 1),
-            Some(("2 down, dead".to_owned(), true))
-        );
-        assert_eq!(
-            format_down_death_tag(2, 3),
-            Some(("2 down, 3 dead".to_owned(), true))
-        );
 
         assert!(outcome_sort_key(Some(&kill)) < outcome_sort_key(Some(&low_wipe)));
         assert!(outcome_sort_key(Some(&low_wipe)) < outcome_sort_key(Some(&high_wipe)));

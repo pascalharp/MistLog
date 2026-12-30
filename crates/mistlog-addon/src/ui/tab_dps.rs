@@ -4,9 +4,12 @@ use nexus::imgui::{
     TableSortDirection, Ui,
 };
 
-use crate::format::{format_down_death_tag, format_u64_thousands};
+use crate::format::format_u64_thousands;
 use crate::textures::profession_texture;
-use crate::ui::widgets::{COLOR_TEXT_MUTED, COLOR_WARN, COLOR_WIPE};
+use crate::ui::widgets::{
+    COLOR_TEXT_MUTED, render_table_text_centered, render_table_text_right,
+    sortable_column_init_width,
+};
 
 const DPS_COL_SUB: usize = 0;
 const DPS_COL_PLAYER: usize = 1;
@@ -81,7 +84,10 @@ pub fn render_dps_tab(
     let table_x0 = ui.cursor_screen_pos()[0];
     let table_w = ui.content_region_avail()[0].max(1.0);
 
-    let mut flags = TableFlags::SORTABLE | TableFlags::BORDERS_INNER_H | TableFlags::SCROLL_Y;
+    let mut flags = TableFlags::SORTABLE
+        | TableFlags::RESIZABLE
+        | TableFlags::BORDERS_INNER_H
+        | TableFlags::SCROLL_Y;
     if !show_dps_bars {
         flags |= TableFlags::ROW_BG;
     }
@@ -186,7 +192,7 @@ fn setup_dps_table_columns(ui: &Ui<'_>) {
     ui.table_setup_column_with(TableColumnSetup {
         name: "Sub",
         flags: TableColumnFlags::WIDTH_FIXED,
-        init_width_or_weight: 36.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Sub", &["All", "10"]),
         ..TableColumnSetup::new("Sub")
     });
     ui.table_setup_column_with(TableColumnSetup {
@@ -200,19 +206,19 @@ fn setup_dps_table_columns(ui: &Ui<'_>) {
         flags: TableColumnFlags::WIDTH_FIXED
             | TableColumnFlags::DEFAULT_SORT
             | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 98.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Target DPS", &["999,999"]),
         ..TableColumnSetup::new("Target DPS")
     });
     ui.table_setup_column_with(TableColumnSetup {
         name: "Cleave DPS",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 96.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Cleave DPS", &["999,999"]),
         ..TableColumnSetup::new("Cleave DPS")
     });
     ui.table_setup_column_with(TableColumnSetup {
         name: "Breakbar",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 86.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Breakbar", &["99,999"]),
         ..TableColumnSetup::new("Breakbar")
     });
 }
@@ -239,7 +245,7 @@ fn render_dps_row(
     if let Some((end_x, bar_color)) = bar {
         draw_cell_bar_slice(ui, end_x, row_h, bar_color);
     }
-    render_centered_cell_text(ui, &player.group.to_string(), COLOR_TEXT_MUTED);
+    render_table_text_centered(ui, &player.group.to_string(), COLOR_TEXT_MUTED);
 
     // Col 1: Spec icon + Player/Account name
     ui.table_next_column();
@@ -272,18 +278,13 @@ fn render_dps_row(
             st.deaths
         ));
     }
-    if let Some((tag, is_dead)) = format_down_death_tag(st.downs, st.deaths) {
-        ui.same_line_with_spacing(0.0, 6.0);
-        let tag_color = if is_dead { COLOR_WIPE } else { COLOR_WARN };
-        ui.text_colored(tag_color, tag);
-    }
 
     // Col 2: Target DPS
     ui.table_next_column();
     if let Some((end_x, bar_color)) = bar {
         draw_cell_bar_slice(ui, end_x, row_h, bar_color);
     }
-    render_right_aligned(
+    render_table_text_right(
         ui,
         &format_u64_thousands(u64::from(st.target_dps)),
         [0.95, 0.96, 0.98, 1.0],
@@ -294,7 +295,7 @@ fn render_dps_row(
     if let Some((end_x, bar_color)) = bar {
         draw_cell_bar_slice(ui, end_x, row_h, bar_color);
     }
-    render_right_aligned(
+    render_table_text_right(
         ui,
         &format_u64_thousands(u64::from(st.all_dps)),
         COLOR_TEXT_MUTED,
@@ -305,7 +306,7 @@ fn render_dps_row(
     if let Some((end_x, bar_color)) = bar {
         draw_cell_bar_slice(ui, end_x, row_h, bar_color);
     }
-    render_right_aligned(ui, &format_u64_thousands(breakbar), COLOR_TEXT_MUTED);
+    render_table_text_right(ui, &format_u64_thousands(breakbar), COLOR_TEXT_MUTED);
 }
 
 fn render_dps_total_row(
@@ -329,41 +330,31 @@ fn render_dps_total_row(
         )
         .thickness(1.0)
         .build();
-    render_centered_cell_text(ui, "All", [0.86, 0.88, 0.92, 1.0]);
+    render_table_text_centered(ui, "All", [0.86, 0.88, 0.92, 1.0]);
 
     ui.table_next_column();
     ui.text_colored([0.98, 0.99, 1.0, 1.0], "Squad Total");
 
     ui.table_next_column();
-    render_right_aligned(
+    render_table_text_right(
         ui,
         &format_u64_thousands(total_target),
         [0.98, 0.99, 1.0, 1.0],
     );
 
     ui.table_next_column();
-    render_right_aligned(
+    render_table_text_right(
         ui,
         &format_u64_thousands(total_cleave),
         [0.86, 0.88, 0.92, 1.0],
     );
 
     ui.table_next_column();
-    render_right_aligned(
+    render_table_text_right(
         ui,
         &format_u64_thousands(total_breakbar),
         [0.86, 0.88, 0.92, 1.0],
     );
-}
-
-fn render_centered_cell_text(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
-    let text_w = ui.calc_text_size(text)[0];
-    let avail = ui.content_region_avail()[0];
-    if avail > text_w {
-        let cur = ui.cursor_pos();
-        ui.set_cursor_pos([cur[0] + (avail - text_w) * 0.5, cur[1]]);
-    }
-    ui.text_colored(color, text);
 }
 
 fn draw_cell_bar_slice(ui: &Ui<'_>, bar_end_x: f32, row_h: f32, color: [f32; 4]) {
@@ -380,14 +371,4 @@ fn draw_cell_bar_slice(ui: &Ui<'_>, bar_end_x: f32, row_h: f32, color: [f32; 4])
         .add_rect([x0, y0], [bar_end_x.min(x1), y1], color)
         .filled(true)
         .build();
-}
-
-fn render_right_aligned(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
-    let tw = ui.calc_text_size(text)[0];
-    let avail = ui.content_region_avail()[0];
-    if avail > tw {
-        let cur = ui.cursor_pos();
-        ui.set_cursor_pos([cur[0] + avail - tw, cur[1]]);
-    }
-    ui.text_colored(color, text);
 }

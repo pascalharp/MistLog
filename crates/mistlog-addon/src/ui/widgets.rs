@@ -904,3 +904,39 @@ pub fn icon_button_pin(ui: &Ui<'_>, id: &str, pinned: bool, tooltip: &str) -> bo
     }
     clicked
 }
+
+/// Computes an unclipped initial inner width for a sortable `WIDTH_FIXED` table column
+/// at the active `ImGui` font scale, accounting for the header sort arrow and sample cell values.
+pub fn sortable_column_init_width(ui: &Ui<'_>, header: &str, sample_values: &[&str]) -> f32 {
+    let sort_arrow_pad = (ui.current_font_size() * 0.65).ceil() + 8.0;
+    let header_w = ui.calc_text_size(header)[0] + sort_arrow_pad;
+    let body_w = sample_values
+        .iter()
+        .map(|s| ui.calc_text_size(s)[0] + 6.0)
+        .fold(0.0_f32, f32::max);
+    header_w.max(body_w).ceil()
+}
+
+/// Renders right-aligned table cell text without inflating `CursorMaxPos.x`, preserving
+/// Dear `ImGui` double-click and context-menu column auto-fit shrinking.
+pub fn render_table_text_right(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
+    let screen_pos = ui.cursor_screen_pos();
+    let avail = ui.content_region_avail()[0];
+    let size = ui.calc_text_size(text);
+    ui.dummy([size[0], ui.text_line_height()]);
+    let draw_x = screen_pos[0] + (avail - size[0]).max(0.0);
+    ui.get_window_draw_list()
+        .add_text([draw_x, screen_pos[1]], color, text);
+}
+
+/// Renders centered table cell text without inflating `CursorMaxPos.x`, preserving
+/// Dear `ImGui` double-click and context-menu column auto-fit shrinking.
+pub fn render_table_text_centered(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
+    let screen_pos = ui.cursor_screen_pos();
+    let avail = ui.content_region_avail()[0];
+    let size = ui.calc_text_size(text);
+    ui.dummy([size[0], ui.text_line_height()]);
+    let draw_x = screen_pos[0] + ((avail - size[0]) * 0.5).max(0.0);
+    ui.get_window_draw_list()
+        .add_text([draw_x, screen_pos[1]], color, text);
+}

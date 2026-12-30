@@ -14,7 +14,7 @@ use crate::state::{EngineCommand, UiSnapshot, is_settings_open, send_command, to
 use crate::ui::widgets::{
     COLOR_ACCENT_HOVER, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WARN, COLOR_WIPE,
     align_right_on_same_line, filter_pill, icon_button_gear, icon_button_refresh, render_spinner,
-    status_dot,
+    render_table_text_right, sortable_column_init_width, status_dot,
 };
 
 const COL_TIME: usize = 0;
@@ -168,6 +168,7 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     let any_filtered =
         !(state.show_raids && state.show_fractals && state.show_wvw && state.show_other);
 
+    let row_right = ui.cursor_screen_pos()[0] + ui.content_region_avail()[0];
     filter_pill(ui, "Raids & Strikes", &mut state.show_raids, any_filtered);
     ui.same_line_with_spacing(0.0, 4.0);
     filter_pill(ui, "Fractals", &mut state.show_fractals, any_filtered);
@@ -178,7 +179,8 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
 
     let icon_w = ui.frame_height();
     let right_icons_w = icon_w * 2.0 + 4.0;
-    let icons_on_top_row = ui.content_region_avail()[0] >= right_icons_w + 6.0;
+    let remaining_top_w = row_right - ui.item_rect_max()[0];
+    let icons_on_top_row = remaining_top_w >= right_icons_w + 6.0;
     if icons_on_top_row {
         align_right_on_same_line(ui, right_icons_w, 4.0);
         if icon_button_refresh(ui, "##rescan_logs", "Rescan logs folder") {
@@ -278,6 +280,7 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     let _c3 = ui.push_style_color(StyleColor::HeaderActive, [0.24, 0.48, 0.78, 0.56]);
 
     let flags = TableFlags::SORTABLE
+        | TableFlags::RESIZABLE
         | TableFlags::ROW_BG
         | TableFlags::BORDERS_INNER_H
         | TableFlags::SCROLL_Y;
@@ -292,7 +295,7 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
         flags: TableColumnFlags::WIDTH_FIXED
             | TableColumnFlags::DEFAULT_SORT
             | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Time", &["00-00 00:00", "-- --:--"]),
         ..TableColumnSetup::new("Time")
     });
     ui.table_setup_column_with(TableColumnSetup {
@@ -304,13 +307,13 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     ui.table_setup_column_with(TableColumnSetup {
         name: "Dur",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 44.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Dur", &["000:00"]),
         ..TableColumnSetup::new("Dur")
     });
     ui.table_setup_column_with(TableColumnSetup {
         name: "Res",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_ASCENDING,
-        init_width_or_weight: 48.0,
+        init_width_or_weight: sortable_column_init_width(ui, "Res", &["100%", "KILL", "WIPE"]),
         ..TableColumnSetup::new("Res")
     });
     ui.table_headers_row();
@@ -397,7 +400,7 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
     let dur_text = entry
         .display_duration_ms()
         .map_or_else(|| "-".to_owned(), |(ms, _)| format_duration_mmss(ms));
-    render_right_aligned_text(ui, &dur_text, COLOR_TEXT_MUTED);
+    render_table_text_right(ui, &dur_text, COLOR_TEXT_MUTED);
 
     // Col 3: Result (spinner while parsing, KILL / XX% / WIPE / -)
     ui.table_next_column();
@@ -415,22 +418,12 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
         } else {
             COLOR_WIPE
         };
-        render_right_aligned_text(ui, &res, color);
+        render_table_text_right(ui, &res, color);
     } else if entry.parse_error.is_some() {
-        render_right_aligned_text(ui, "N/A", COLOR_TEXT_MUTED);
+        render_table_text_right(ui, "N/A", COLOR_TEXT_MUTED);
     } else {
-        render_right_aligned_text(ui, "-", COLOR_TEXT_MUTED);
+        render_table_text_right(ui, "-", COLOR_TEXT_MUTED);
     }
-}
-
-fn render_right_aligned_text(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
-    let text_w = ui.calc_text_size(text)[0];
-    let avail = ui.content_region_avail()[0];
-    if avail > text_w {
-        let cur = ui.cursor_pos();
-        ui.set_cursor_pos([cur[0] + avail - text_w, cur[1]]);
-    }
-    ui.text_colored(color, text);
 }
 
 fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
