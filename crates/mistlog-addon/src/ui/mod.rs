@@ -16,9 +16,9 @@ use crate::state::{
 use crate::ui::sidebar::{SidebarState, render_sidebar};
 use crate::ui::summary::{SummaryAction, SummaryUiState, render_summary};
 
-const DEFAULT_MAIN_WIDTH: f32 = 880.0;
+const DEFAULT_MAIN_WIDTH: f32 = 905.0;
 const DEFAULT_MAIN_HEIGHT: f32 = 520.0;
-const DEFAULT_SIDEBAR_WIDTH: f32 = 330.0;
+const DEFAULT_SIDEBAR_WIDTH: f32 = 355.0;
 const MIN_SIDEBAR_WIDTH: f32 = 250.0;
 const MAX_SIDEBAR_WIDTH: f32 = 560.0;
 const MIN_SUMMARY_WIDTH: f32 = 360.0;

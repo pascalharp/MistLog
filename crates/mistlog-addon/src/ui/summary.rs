@@ -13,8 +13,8 @@ use crate::ui::tab_dps::{DpsTabState, render_dps_tab};
 use crate::ui::widgets::{
     ActionButtonClick, ActionButtonState, COLOR_ACCENT, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE,
     accent_button, align_right_on_same_line, danger_button, disabled_button_with_tooltip,
-    icon_button_dock, icon_button_trash, icon_button_undock, render_busy_pill, render_spinner,
-    selectable_pill, status_action_button, trash_button_width,
+    icon_button_dock, icon_button_pin, icon_button_trash, icon_button_undock, phase_chip,
+    render_busy_pill, render_spinner, status_action_button, trash_button_width, underline_tab,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,7 +68,7 @@ pub fn render_summary(
     ui.separator();
 
     if let Some(entry) = selected_entry {
-        render_encounter_banner(ui, entry, snap);
+        render_encounter_banner(ui, entry, snap, state.selected_phase);
         ui.separator();
     }
 
@@ -158,28 +158,11 @@ fn render_top_toolbar(
 ) -> SummaryAction {
     let ei_ready = matches!(snap.ei_status, Some(EiRuntimeStatus::Ready { .. }));
 
-    // Left group: Option C zero-shift status buttons (Local HTML | dps.report | wingman)
+    // Left group: Local HTML action (dps.report and wingman hidden until Step 4.5)
     render_local_html_action(ui, state, snap, selected_entry, ei_ready);
 
-    ui.same_line_with_spacing(0.0, 5.0);
-    let _ = status_action_button(
-        ui,
-        "##act_dps_report",
-        "dps.report",
-        ActionButtonState::Disabled,
-        "dps.report upload coming soon",
-    );
-    ui.same_line_with_spacing(0.0, 5.0);
-    let _ = status_action_button(
-        ui,
-        "##act_wingman",
-        "wingman",
-        ActionButtonState::Disabled,
-        "Wingman upload coming soon",
-    );
-
-    // Right group: inline Delete confirmation + Dock/Undock button
-    let dock_w = ui.frame_height();
+    // Right group: Pin toggle + inline Delete confirmation + Dock/Undock button
+    let btn_h = ui.frame_height();
     let confirming =
         selected_entry.is_some_and(|e| state.confirming_delete_key.as_ref() == Some(&e.key));
 
@@ -199,13 +182,26 @@ fn render_top_toolbar(
     };
 
     let right_group_w = if delete_w > 0.0 {
-        delete_w + 6.0 + dock_w
+        btn_h + 6.0 + delete_w + 6.0 + btn_h
     } else {
-        dock_w
+        btn_h
     };
     align_right_on_same_line(ui, right_group_w, 6.0);
 
     if let Some(entry) = selected_entry {
+        let pin_tip = if entry.pinned {
+            "Unpin log"
+        } else {
+            "Pin log (protect from deletion)"
+        };
+        if icon_button_pin(ui, "##pin_selected_log", entry.pinned, pin_tip) {
+            send_command(EngineCommand::TogglePin(entry.key.clone()));
+            if !entry.pinned {
+                state.confirming_delete_key = None;
+            }
+        }
+        ui.same_line_with_spacing(0.0, 6.0);
+
         if confirming {
             ui.text_colored(COLOR_WIPE, "Delete log?");
             ui.same_line_with_spacing(0.0, 4.0);
@@ -245,7 +241,12 @@ fn render_top_toolbar(
     SummaryAction::None
 }
 
-fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot) {
+fn render_encounter_banner(
+    ui: &Ui<'_>,
+    entry: &ArchiveEntry,
+    snap: &UiSnapshot,
+    selected_phase: usize,
+) {
     let report = snap.active_report.as_deref();
     let boss_name = report.map_or(entry.boss_name.as_str(), |r| r.encounter.name.as_str());
     let full_time = format_full_time(
@@ -264,22 +265,39 @@ fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot)
             COLOR_WIPE
         };
         (
-            format_banner_outcome(r.encounter.success, r.encounter.wipe_hp_percent),
+            format_banner_outcome(
+                r.encounter.success,
+                r.encounter.wipe_hp_percent,
+                r.encounter.wipe_phase_name.as_deref(),
+            ),
             color,
         )
     } else if let Some(o) = &entry.outcome {
         let color = if o.success { COLOR_KILL } else { COLOR_WIPE };
-        (format_banner_outcome(o.success, o.wipe_hp_percent), color)
+        (
+            format_banner_outcome(o.success, o.wipe_hp_percent, o.wipe_phase_name.as_deref()),
+            color,
+        )
     } else if entry.parse_error.is_some() {
         ("Unparseable".to_owned(), COLOR_TEXT_MUTED)
     } else {
         ("Unparsed".to_owned(), COLOR_TEXT_MUTED)
     };
 
-    let dur_text = if let Some(r) = report {
-        format_duration_long(r.encounter.duration_ms)
+    let (dur_text, dur_tooltip) = if let Some(r) = report {
+        let full_dur = format_duration_long(r.encounter.duration_ms);
+        if selected_phase > 0
+            && let Some(phase) = r.phases.get(selected_phase)
+        {
+            (
+                format_phase_range(phase.start_ms, phase.end_ms),
+                Some(format!("Full fight: {full_dur}")),
+            )
+        } else {
+            (full_dur, None)
+        }
     } else {
-        entry.display_duration_ms().map_or_else(
+        let text = entry.display_duration_ms().map_or_else(
             || "-".to_owned(),
             |(ms, exact)| {
                 if exact {
@@ -288,7 +306,8 @@ fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot)
                     format!("~{}", format_duration_long(ms))
                 }
             },
-        )
+        );
+        (text, None)
     };
 
     let right_w = ui.calc_text_size(&outcome_text)[0] + 10.0 + ui.calc_text_size(&dur_text)[0];
@@ -297,6 +316,11 @@ fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot)
     ui.text_colored(outcome_color, &outcome_text);
     ui.same_line_with_spacing(0.0, 10.0);
     ui.text(&dur_text);
+    if let Some(tip) = dur_tooltip
+        && ui.is_item_hovered()
+    {
+        ui.tooltip_text(tip);
+    }
 }
 
 fn render_body(
@@ -331,14 +355,10 @@ fn render_body(
                 snap.config.show_account_names,
             ),
             SummaryTab::Boons => {
-                render_centered_message(ui, "Subgroup Boons", Some("Arriving next in Step 4.4b"));
+                render_centered_message(ui, "Boons", Some("Coming soon"));
             }
             SummaryTab::Deaths => {
-                render_centered_message(
-                    ui,
-                    "Deaths & Mechanics",
-                    Some("Arriving next in Step 4.4c"),
-                );
+                render_centered_message(ui, "Deaths & Mechanics", Some("Coming soon"));
             }
         }
         return;
@@ -646,7 +666,29 @@ fn render_phase_bar(ui: &Ui<'_>, report: &CompactReport, selected_phase: &mut us
     );
 
     if !bar.row2.is_empty() {
-        ui.indent_by(14.0);
+        let p = ui.cursor_screen_pos();
+        let line_h = ui.frame_height();
+        ui.dummy([12.0, line_h]);
+        {
+            let draw = ui.get_window_draw_list();
+            draw.add_line(
+                [p[0] + 4.0, p[1] + 2.0],
+                [p[0] + 4.0, p[1] + line_h * 0.55],
+                COLOR_TEXT_MUTED,
+            )
+            .thickness(1.2)
+            .build();
+            draw.add_line(
+                [p[0] + 4.0, p[1] + line_h * 0.55],
+                [p[0] + 11.0, p[1] + line_h * 0.55],
+                COLOR_TEXT_MUTED,
+            )
+            .thickness(1.2)
+            .build();
+        }
+        ui.same_line_with_spacing(0.0, 4.0);
+        ui.text_colored(COLOR_TEXT_MUTED, "Sub-phase:");
+        ui.same_line_with_spacing(0.0, 6.0);
         render_wrapped_phase_row(
             ui,
             "p2",
@@ -656,7 +698,6 @@ fn render_phase_bar(ui: &Ui<'_>, report: &CompactReport, selected_phase: &mut us
             usize::MAX,
             selected_phase,
         );
-        ui.unindent_by(14.0);
     }
 
     ui.separator();
@@ -690,12 +731,17 @@ fn render_wrapped_phase_row(
         let id = format!("{row_tag}_{idx}");
         let is_selected = idx == current_selected;
         let is_parent = idx == parent_highlight && !is_selected;
-        if selectable_pill(ui, &id, label, is_selected, is_parent) {
+        if phase_chip(ui, &id, label, is_selected, is_parent) {
             *selected_out = idx;
         }
         if ui.is_item_hovered() {
+            let extra = if is_parent {
+                format!("\nClick to view full {} phase", phase.name)
+            } else {
+                String::new()
+            };
             ui.tooltip_text(format!(
-                "{}\n{}",
+                "{}\n{}{extra}",
                 phase.name,
                 format_phase_range(phase.start_ms, phase.end_ms)
             ));
@@ -705,32 +751,24 @@ fn render_wrapped_phase_row(
 }
 
 fn render_summary_tabs(ui: &Ui<'_>, selected_tab: &mut SummaryTab) {
-    if selectable_pill(
+    if underline_tab(
         ui,
         "tab_dps",
         "DPS & Breakbar",
         *selected_tab == SummaryTab::Dps,
-        false,
     ) {
         *selected_tab = SummaryTab::Dps;
     }
-    ui.same_line_with_spacing(0.0, 4.0);
-    if selectable_pill(
-        ui,
-        "tab_boons",
-        "Subgroup Boons",
-        *selected_tab == SummaryTab::Boons,
-        false,
-    ) {
+    ui.same_line_with_spacing(0.0, 2.0);
+    if underline_tab(ui, "tab_boons", "Boons", *selected_tab == SummaryTab::Boons) {
         *selected_tab = SummaryTab::Boons;
     }
-    ui.same_line_with_spacing(0.0, 4.0);
-    if selectable_pill(
+    ui.same_line_with_spacing(0.0, 2.0);
+    if underline_tab(
         ui,
         "tab_deaths",
         "Deaths & Mechanics",
         *selected_tab == SummaryTab::Deaths,
-        false,
     ) {
         *selected_tab = SummaryTab::Deaths;
     }

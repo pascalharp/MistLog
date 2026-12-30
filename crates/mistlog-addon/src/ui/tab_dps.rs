@@ -1,11 +1,12 @@
 use mistlog_core::{CompactReport, PlayerInfo, PlayerPhaseStats};
 use nexus::imgui::{
-    Image, TableBgTarget, TableColumnFlags, TableColumnSetup, TableFlags, TableSortDirection, Ui,
+    Image, TableBgTarget, TableColumnFlags, TableColumnSetup, TableFlags, TableRowFlags,
+    TableSortDirection, Ui,
 };
 
-use crate::format::format_u64_thousands;
+use crate::format::{format_down_death_tag, format_u64_thousands};
 use crate::textures::profession_texture;
-use crate::ui::widgets::COLOR_TEXT_MUTED;
+use crate::ui::widgets::{COLOR_TEXT_MUTED, COLOR_WARN, COLOR_WIPE};
 
 const DPS_COL_SUB: usize = 0;
 const DPS_COL_PLAYER: usize = 1;
@@ -90,7 +91,7 @@ pub fn render_dps_tab(
 
     ui.table_setup_scroll_freeze(0, 1);
     setup_dps_table_columns(ui);
-    ui.table_headers_row();
+    render_dps_header_row(ui);
 
     if let Some(specs_mut) = ui.table_sort_specs_mut() {
         specs_mut.conditional_sort(|specs| {
@@ -151,7 +152,34 @@ pub fn render_dps_tab(
         render_dps_row(ui, player, st, bb, bar_end_x, is_self, show_account_names);
     }
 
-    render_dps_total_row(ui, total_target, total_cleave, total_breakbar);
+    render_dps_total_row(
+        ui,
+        table_x0,
+        table_w,
+        total_target,
+        total_cleave,
+        total_breakbar,
+    );
+}
+
+fn render_dps_header_row(ui: &Ui<'_>) {
+    ui.table_next_row_with_flags(TableRowFlags::HEADERS);
+    let headers: [(&str, Option<&str>); 5] = [
+        ("Sub", None),
+        ("Player", None),
+        ("Target DPS", None),
+        ("Cleave DPS", None),
+        ("Breakbar", Some("Total defiance bar (CC) damage")),
+    ];
+    for (label, tooltip) in headers {
+        ui.table_next_column();
+        ui.table_header(label);
+        if let Some(tip) = tooltip
+            && ui.is_item_hovered()
+        {
+            ui.tooltip_text(tip);
+        }
+    }
 }
 
 fn setup_dps_table_columns(ui: &Ui<'_>) {
@@ -172,19 +200,19 @@ fn setup_dps_table_columns(ui: &Ui<'_>) {
         flags: TableColumnFlags::WIDTH_FIXED
             | TableColumnFlags::DEFAULT_SORT
             | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 90.0,
+        init_width_or_weight: 98.0,
         ..TableColumnSetup::new("Target DPS")
     });
     ui.table_setup_column_with(TableColumnSetup {
-        name: "Cleave",
+        name: "Cleave DPS",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
-        ..TableColumnSetup::new("Cleave")
+        init_width_or_weight: 96.0,
+        ..TableColumnSetup::new("Cleave DPS")
     });
     ui.table_setup_column_with(TableColumnSetup {
         name: "Breakbar",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 80.0,
+        init_width_or_weight: 86.0,
         ..TableColumnSetup::new("Breakbar")
     });
 }
@@ -244,6 +272,11 @@ fn render_dps_row(
             st.deaths
         ));
     }
+    if let Some((tag, is_dead)) = format_down_death_tag(st.downs, st.deaths) {
+        ui.same_line_with_spacing(0.0, 6.0);
+        let tag_color = if is_dead { COLOR_WIPE } else { COLOR_WARN };
+        ui.text_colored(tag_color, tag);
+    }
 
     // Col 2: Target DPS
     ui.table_next_column();
@@ -275,28 +308,52 @@ fn render_dps_row(
     render_right_aligned(ui, &format_u64_thousands(breakbar), COLOR_TEXT_MUTED);
 }
 
-fn render_dps_total_row(ui: &Ui<'_>, total_target: u64, total_cleave: u64, total_breakbar: u64) {
+fn render_dps_total_row(
+    ui: &Ui<'_>,
+    table_x0: f32,
+    table_w: f32,
+    total_target: u64,
+    total_cleave: u64,
+    total_breakbar: u64,
+) {
     ui.table_next_row();
-    ui.table_set_bg_color(TableBgTarget::ROW_BG0, [0.16, 0.18, 0.22, 0.88]);
+    ui.table_set_bg_color(TableBgTarget::ROW_BG0, [0.18, 0.21, 0.26, 0.95]);
 
     ui.table_next_column();
-    render_centered_cell_text(ui, "All", COLOR_TEXT_MUTED);
+    let row_top = ui.cursor_screen_pos()[1] - 2.0;
+    ui.get_window_draw_list()
+        .add_line(
+            [table_x0, row_top],
+            [table_x0 + table_w, row_top],
+            [0.36, 0.40, 0.48, 0.85],
+        )
+        .thickness(1.0)
+        .build();
+    render_centered_cell_text(ui, "All", [0.86, 0.88, 0.92, 1.0]);
 
     ui.table_next_column();
-    ui.text("Squad Total");
+    ui.text_colored([0.98, 0.99, 1.0, 1.0], "Squad Total");
 
     ui.table_next_column();
     render_right_aligned(
         ui,
         &format_u64_thousands(total_target),
-        [0.95, 0.96, 0.98, 1.0],
+        [0.98, 0.99, 1.0, 1.0],
     );
 
     ui.table_next_column();
-    render_right_aligned(ui, &format_u64_thousands(total_cleave), COLOR_TEXT_MUTED);
+    render_right_aligned(
+        ui,
+        &format_u64_thousands(total_cleave),
+        [0.86, 0.88, 0.92, 1.0],
+    );
 
     ui.table_next_column();
-    render_right_aligned(ui, &format_u64_thousands(total_breakbar), COLOR_TEXT_MUTED);
+    render_right_aligned(
+        ui,
+        &format_u64_thousands(total_breakbar),
+        [0.86, 0.88, 0.92, 1.0],
+    );
 }
 
 fn render_centered_cell_text(ui: &Ui<'_>, text: &str, color: [f32; 4]) {

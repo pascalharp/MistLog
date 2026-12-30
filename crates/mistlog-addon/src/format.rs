@@ -66,13 +66,33 @@ pub fn format_res_cell(outcome: &CachedOutcome) -> String {
     }
 }
 
-pub fn format_banner_outcome(success: bool, wipe_hp_percent: Option<f32>) -> String {
+pub fn format_banner_outcome(
+    success: bool,
+    wipe_hp_percent: Option<f32>,
+    wipe_phase_name: Option<&str>,
+) -> String {
     if success {
-        "KILL".to_owned()
-    } else if let Some(hp) = wipe_hp_percent {
-        format!("WIPE - {hp:.1}% HP")
-    } else {
-        "WIPE".to_owned()
+        return "KILL".to_owned();
+    }
+    let phase = wipe_phase_name.map(str::trim).filter(|s| !s.is_empty());
+    match (phase, wipe_hp_percent) {
+        (Some(name), Some(hp)) => format!("WIPE - {name} ({hp:.1}% HP)"),
+        (Some(name), None) => format!("WIPE - {name}"),
+        (None, Some(hp)) => format!("WIPE - {hp:.1}% HP"),
+        (None, None) => "WIPE".to_owned(),
+    }
+}
+
+/// Formats compact inline down/death status tags for a player row.
+/// Returns `Some((label, is_dead))` when `downs > 0 || deaths > 0`.
+pub fn format_down_death_tag(downs: u32, deaths: u32) -> Option<(String, bool)> {
+    match (downs, deaths) {
+        (0, 0) => None,
+        (d, 0) => Some((format!("{d} down"), false)),
+        (0, 1) => Some(("dead".to_owned(), true)),
+        (0, k) => Some((format!("{k} dead"), true)),
+        (d, 1) => Some((format!("{d} down, dead"), true)),
+        (d, k) => Some((format!("{d} down, {k} dead"), true)),
     }
 }
 
@@ -263,9 +283,39 @@ mod tests {
         assert_eq!(format_res_cell(&kill), "KILL");
         assert_eq!(format_res_cell(&low_wipe), "18%");
         assert_eq!(format_res_cell(&unknown_wipe), "WIPE");
-        assert_eq!(format_banner_outcome(true, None), "KILL");
-        assert_eq!(format_banner_outcome(false, Some(44.2)), "WIPE - 44.2% HP");
-        assert_eq!(format_banner_outcome(false, None), "WIPE");
+        assert_eq!(format_banner_outcome(true, None, None), "KILL");
+        assert_eq!(
+            format_banner_outcome(false, Some(44.2), None),
+            "WIPE - 44.2% HP"
+        );
+        assert_eq!(
+            format_banner_outcome(false, Some(100.0), Some("Purification 2")),
+            "WIPE - Purification 2 (100.0% HP)"
+        );
+        assert_eq!(
+            format_banner_outcome(false, None, Some("Purification 2")),
+            "WIPE - Purification 2"
+        );
+        assert_eq!(format_banner_outcome(false, None, None), "WIPE");
+
+        assert_eq!(format_down_death_tag(0, 0), None);
+        assert_eq!(
+            format_down_death_tag(1, 0),
+            Some(("1 down".to_owned(), false))
+        );
+        assert_eq!(format_down_death_tag(0, 1), Some(("dead".to_owned(), true)));
+        assert_eq!(
+            format_down_death_tag(0, 2),
+            Some(("2 dead".to_owned(), true))
+        );
+        assert_eq!(
+            format_down_death_tag(2, 1),
+            Some(("2 down, dead".to_owned(), true))
+        );
+        assert_eq!(
+            format_down_death_tag(2, 3),
+            Some(("2 down, 3 dead".to_owned(), true))
+        );
 
         assert!(outcome_sort_key(Some(&kill)) < outcome_sort_key(Some(&low_wipe)));
         assert!(outcome_sort_key(Some(&low_wipe)) < outcome_sort_key(Some(&high_wipe)));

@@ -9,6 +9,7 @@ pub const COLOR_MUTED_BTN_HOVER: [f32; 4] = [0.24, 0.26, 0.30, 0.95];
 pub const COLOR_TEXT_MUTED: [f32; 4] = [0.60, 0.62, 0.66, 1.0];
 pub const COLOR_KILL: [f32; 4] = [0.45, 0.90, 0.55, 1.0];
 pub const COLOR_WIPE: [f32; 4] = [0.95, 0.48, 0.42, 1.0];
+pub const COLOR_WARN: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
 pub const COLOR_DANGER_BG: [f32; 4] = [0.62, 0.20, 0.18, 0.95];
 pub const COLOR_DANGER_BG_HOVER: [f32; 4] = [0.76, 0.25, 0.22, 1.0];
 
@@ -116,9 +117,19 @@ fn with_button_colors<R>(
     f()
 }
 
-/// Renders a toggle pill button (`Raids`, `Fractals`, `WvW`, `Other`).
-pub fn toggle_pill(ui: &Ui<'_>, label: &str, active: &mut bool) -> bool {
-    let clicked = if *active {
+/// Renders a category filter pill that stays neutral when all categories are enabled
+/// (unfiltered default) and highlights active selection only when narrowing the list.
+pub fn filter_pill(ui: &Ui<'_>, label: &str, active: &mut bool, any_filter_active: bool) -> bool {
+    let clicked = if !any_filter_active {
+        with_button_colors(
+            ui,
+            [0.20, 0.22, 0.26, 0.90],
+            [0.26, 0.29, 0.35, 0.95],
+            COLOR_ACCENT,
+            [0.84, 0.86, 0.90, 1.0],
+            || ui.button(label),
+        )
+    } else if *active {
         with_button_colors(
             ui,
             COLOR_ACCENT,
@@ -130,7 +141,7 @@ pub fn toggle_pill(ui: &Ui<'_>, label: &str, active: &mut bool) -> bool {
     } else {
         with_button_colors(
             ui,
-            COLOR_MUTED_BTN,
+            [0.14, 0.15, 0.18, 0.70],
             COLOR_MUTED_BTN_HOVER,
             COLOR_MUTED_BTN,
             COLOR_TEXT_MUTED,
@@ -214,8 +225,8 @@ fn status_button_palette(
     }
 }
 
-/// Renders a fixed-width pill button with a permanent leading status dot/ring/spinner slot so
-/// state transitions (`Idle -> Busy -> Ready`) never shift neighboring toolbar controls.
+/// Renders an action button with no leading hollow circle when idle, a spinning arc while busy,
+/// and a crisp green vector checkmark when ready.
 pub fn status_action_button(
     ui: &Ui<'_>,
     id: &str,
@@ -224,12 +235,17 @@ pub fn status_action_button(
     tooltip: &str,
 ) -> ActionButtonClick {
     let frame_h = ui.frame_height();
-    let radius = 4.5_f32;
-    let dot_d = radius * 2.0;
-    let pad_x = 8.0_f32;
-    let gap = 6.0_f32;
+    let pad_x = 10.0_f32;
+    let icon_w = 10.0_f32;
+    let gap = 5.0_f32;
     let text_size = ui.calc_text_size(label);
-    let width = pad_x + dot_d + gap + text_size[0] + pad_x;
+    let has_icon = matches!(state, ActionButtonState::Busy | ActionButtonState::Ready);
+    let content_w = if has_icon {
+        icon_w + gap + text_size[0]
+    } else {
+        text_size[0]
+    };
+    let width = (pad_x + icon_w + gap + text_size[0] + pad_x).max(pad_x * 2.0 + content_w);
 
     let pos = ui.cursor_screen_pos();
     let left_clicked = ui.invisible_button(id, [width, frame_h]);
@@ -248,39 +264,59 @@ pub fn status_action_button(
         .rounding(3.0)
         .build();
 
-    let center = [pos[0] + pad_x + radius, pos[1] + frame_h * 0.5];
+    let start_x = pos[0] + (width - content_w) * 0.5;
+    let cy = pos[1] + frame_h * 0.5;
     match state {
-        ActionButtonState::Idle => {
-            draw.add_circle(center, radius, COLOR_TEXT_MUTED)
-                .thickness(1.4)
-                .num_segments(16)
-                .build();
-        }
-        ActionButtonState::Disabled => {
-            draw.add_circle(center, radius, [0.45, 0.47, 0.51, 0.65])
-                .thickness(1.2)
-                .num_segments(16)
-                .build();
-        }
         ActionButtonState::Busy => {
-            draw_spinner_at(&draw, ui.time(), center, radius, 1.6, COLOR_ACCENT_HOVER);
+            draw_spinner_at(
+                &draw,
+                ui.time(),
+                [start_x + icon_w * 0.5, cy],
+                4.5,
+                1.6,
+                COLOR_ACCENT_HOVER,
+            );
+            draw.add_text(
+                [
+                    start_x + icon_w + gap,
+                    pos[1] + (frame_h - text_size[1]) * 0.5,
+                ],
+                text_color,
+                label,
+            );
         }
         ActionButtonState::Ready => {
-            draw.add_circle(center, radius, COLOR_KILL)
-                .filled(true)
-                .num_segments(16)
-                .build();
+            draw.add_line(
+                [start_x + 1.0, cy + 0.3],
+                [start_x + 3.6, cy + 3.0],
+                COLOR_KILL,
+            )
+            .thickness(1.8)
+            .build();
+            draw.add_line(
+                [start_x + 3.6, cy + 3.0],
+                [start_x + 9.0, cy - 3.2],
+                COLOR_KILL,
+            )
+            .thickness(1.8)
+            .build();
+            draw.add_text(
+                [
+                    start_x + icon_w + gap,
+                    pos[1] + (frame_h - text_size[1]) * 0.5,
+                ],
+                text_color,
+                label,
+            );
+        }
+        ActionButtonState::Idle | ActionButtonState::Disabled => {
+            draw.add_text(
+                [start_x, pos[1] + (frame_h - text_size[1]) * 0.5],
+                text_color,
+                label,
+            );
         }
     }
-
-    draw.add_text(
-        [
-            pos[0] + pad_x + dot_d + gap,
-            pos[1] + (frame_h - text_size[1]) * 0.5,
-        ],
-        text_color,
-        label,
-    );
 
     if hovered && !tooltip.is_empty() {
         ui.tooltip_text(tooltip);
@@ -542,57 +578,6 @@ pub fn danger_button(ui: &Ui<'_>, label: &str) -> bool {
     )
 }
 
-/// Renders a subtle right-aligned disclosure button with a drawn triangle icon.
-pub fn disclosure_toggle(ui: &Ui<'_>, id: &str, label: &str, open: &mut bool) {
-    let frame_h = ui.frame_height();
-    let tri_w = 10.0;
-    let gap = 4.0;
-    let text_size = ui.calc_text_size(label);
-    let width = tri_w + gap + text_size[0] + 4.0;
-
-    let pos = ui.cursor_screen_pos();
-    if ui.invisible_button(id, [width, frame_h]) {
-        *open = !*open;
-    }
-    let hovered = ui.is_item_hovered();
-    let fg = if hovered {
-        [0.95, 0.96, 0.98, 1.0]
-    } else {
-        COLOR_TEXT_MUTED
-    };
-
-    let draw = ui.get_window_draw_list();
-    let cx = pos[0] + tri_w * 0.5;
-    let cy = pos[1] + frame_h * 0.5;
-    if *open {
-        draw.add_triangle(
-            [cx - 4.0, cy - 2.5],
-            [cx + 4.0, cy - 2.5],
-            [cx, cy + 3.5],
-            fg,
-        )
-        .filled(true)
-        .build();
-    } else {
-        draw.add_triangle(
-            [cx - 2.5, cy - 4.0],
-            [cx + 3.5, cy],
-            [cx - 2.5, cy + 4.0],
-            fg,
-        )
-        .filled(true)
-        .build();
-    }
-    draw.add_text(
-        [
-            pos[0] + tri_w + gap,
-            pos[1] + (frame_h - text_size[1]) * 0.5,
-        ],
-        fg,
-        label,
-    );
-}
-
 /// Renders a square vector gear button matching `icon_button_arrow_box` styling.
 pub fn icon_button_gear(ui: &Ui<'_>, id: &str, active_state: bool, tooltip: &str) -> bool {
     let size = ui.frame_height();
@@ -686,41 +671,236 @@ pub fn section_header(ui: &Ui<'_>, title: &str) {
     ui.text_colored(COLOR_ACCENT_HOVER, title);
 }
 
-/// Renders a compact pill/tab button supporting selected and subtle parent-selected states.
-pub fn selectable_pill(
-    ui: &Ui<'_>,
-    id: &str,
-    label: &str,
-    selected: bool,
-    subtle_parent: bool,
-) -> bool {
-    let btn_label = format!("{label}##{id}");
-    if selected {
-        with_button_colors(
-            ui,
-            COLOR_ACCENT,
+/// Renders a subtle outlined timeline chip for phase selection.
+pub fn phase_chip(ui: &Ui<'_>, id: &str, label: &str, selected: bool, subtle_parent: bool) -> bool {
+    let frame_h = ui.frame_height();
+    let pad_x = 8.0_f32;
+    let text_size = ui.calc_text_size(label);
+    let width = text_size[0] + pad_x * 2.0;
+
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [width, frame_h]);
+    let hovered = ui.is_item_hovered();
+
+    let (bg, border, text_color) = if selected {
+        (
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.28],
             COLOR_ACCENT_HOVER,
-            COLOR_ACCENT,
             [1.0, 1.0, 1.0, 1.0],
-            || ui.button(&btn_label),
         )
     } else if subtle_parent {
-        with_button_colors(
-            ui,
-            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.35],
-            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.50],
-            COLOR_ACCENT,
-            [0.95, 0.96, 0.98, 1.0],
-            || ui.button(&btn_label),
+        (
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.14],
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.55],
+            [0.92, 0.94, 0.97, 1.0],
+        )
+    } else if hovered {
+        (
+            [0.22, 0.24, 0.29, 0.90],
+            [0.42, 0.46, 0.54, 0.85],
+            [0.96, 0.97, 0.99, 1.0],
         )
     } else {
-        with_button_colors(
-            ui,
-            COLOR_MUTED_BTN,
-            COLOR_MUTED_BTN_HOVER,
-            COLOR_MUTED_BTN,
-            COLOR_TEXT_MUTED,
-            || ui.button(&btn_label),
+        (
+            [0.14, 0.15, 0.18, 0.65],
+            [0.28, 0.30, 0.35, 0.60],
+            [0.72, 0.74, 0.78, 1.0],
         )
+    };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], border)
+        .rounding(3.0)
+        .build();
+    draw.add_text(
+        [pos[0] + pad_x, pos[1] + (frame_h - text_size[1]) * 0.5],
+        text_color,
+        label,
+    );
+    clicked
+}
+
+/// Renders a flat borderless view tab with a bottom accent underline when selected.
+pub fn underline_tab(ui: &Ui<'_>, id: &str, label: &str, selected: bool) -> bool {
+    let frame_h = ui.frame_height() + 2.0;
+    let pad_x = 10.0_f32;
+    let text_size = ui.calc_text_size(label);
+    let width = text_size[0] + pad_x * 2.0;
+
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [width, frame_h]);
+    let hovered = ui.is_item_hovered();
+
+    let draw = ui.get_window_draw_list();
+    if hovered && !selected {
+        draw.add_rect(
+            pos,
+            [pos[0] + width, pos[1] + frame_h],
+            [0.24, 0.26, 0.30, 0.45],
+        )
+        .filled(true)
+        .rounding(2.0)
+        .build();
     }
+
+    let text_color = if selected {
+        [1.0, 1.0, 1.0, 1.0]
+    } else if hovered {
+        [0.90, 0.92, 0.95, 1.0]
+    } else {
+        COLOR_TEXT_MUTED
+    };
+    draw.add_text(
+        [
+            pos[0] + pad_x,
+            pos[1] + (frame_h - text_size[1]) * 0.5 - 1.0,
+        ],
+        text_color,
+        label,
+    );
+
+    if selected {
+        draw.add_rect(
+            [pos[0] + 2.0, pos[1] + frame_h - 2.5],
+            [pos[0] + width - 2.0, pos[1] + frame_h],
+            COLOR_ACCENT_HOVER,
+        )
+        .filled(true)
+        .build();
+    }
+    clicked
+}
+
+/// Renders a square vector refresh button with a circular arrow.
+pub fn icon_button_refresh(ui: &Ui<'_>, id: &str, tooltip: &str) -> bool {
+    let size = ui.frame_height();
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [size, size]);
+    let hovered = ui.is_item_hovered();
+    let pressed = ui.is_item_active();
+
+    let bg = if pressed {
+        COLOR_ACCENT
+    } else if hovered {
+        COLOR_MUTED_BTN_HOVER
+    } else {
+        COLOR_MUTED_BTN
+    };
+    let border = if hovered {
+        COLOR_ACCENT
+    } else {
+        [0.32, 0.34, 0.38, 0.70]
+    };
+    let fg = if hovered || pressed {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.82, 0.84, 0.88, 1.0]
+    };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], border)
+        .rounding(3.0)
+        .build();
+
+    let cx = pos[0] + size * 0.5;
+    let cy = pos[1] + size * 0.5;
+    let radius = size * 0.27;
+    let start_a = -PI * 0.25;
+    let span = TAU * 0.78;
+    let segs: u8 = 12;
+    for i in 0..segs {
+        let a0 = start_a + (f32::from(i) / f32::from(segs)) * span;
+        let a1 = start_a + (f32::from(i + 1) / f32::from(segs)) * span;
+        draw.add_line(
+            [cx + a0.cos() * radius, cy + a0.sin() * radius],
+            [cx + a1.cos() * radius, cy + a1.sin() * radius],
+            fg,
+        )
+        .thickness(1.6)
+        .build();
+    }
+    let tip_a = start_a;
+    let tx = cx + tip_a.cos() * radius;
+    let ty = cy + tip_a.sin() * radius;
+    draw.add_triangle(
+        [tx + 2.5, ty + 1.2],
+        [tx - 2.6, ty + 1.6],
+        [tx + 0.6, ty - 2.8],
+        fg,
+    )
+    .filled(true)
+    .build();
+
+    if hovered {
+        ui.tooltip_text(tooltip);
+    }
+    clicked
+}
+
+/// Renders a square vector pushpin button highlighted in gold when `pinned` is true.
+pub fn icon_button_pin(ui: &Ui<'_>, id: &str, pinned: bool, tooltip: &str) -> bool {
+    let size = ui.frame_height();
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [size, size]);
+    let hovered = ui.is_item_hovered();
+    let pressed = ui.is_item_active();
+
+    let bg = if pressed || pinned {
+        [COLOR_WARN[0], COLOR_WARN[1], COLOR_WARN[2], 0.24]
+    } else if hovered {
+        COLOR_MUTED_BTN_HOVER
+    } else {
+        COLOR_MUTED_BTN
+    };
+    let border = if pinned || hovered {
+        if pinned { COLOR_WARN } else { COLOR_ACCENT }
+    } else {
+        [0.32, 0.34, 0.38, 0.70]
+    };
+    let fg = if pinned {
+        COLOR_WARN
+    } else if hovered || pressed {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.82, 0.84, 0.88, 1.0]
+    };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], border)
+        .rounding(3.0)
+        .build();
+
+    let cx = pos[0] + size * 0.5;
+    let cy = pos[1] + size * 0.5;
+    // Pin head, waist/body, flange, and needle.
+    draw.add_line([cx - 2.6, cy - 4.5], [cx + 2.6, cy - 4.5], fg)
+        .thickness(2.0)
+        .build();
+    draw.add_rect([cx - 2.0, cy - 4.0], [cx + 2.0, cy + 0.4], fg)
+        .filled(pinned)
+        .rounding(0.5)
+        .build();
+    draw.add_line([cx - 4.0, cy + 0.6], [cx + 4.0, cy + 0.6], fg)
+        .thickness(1.6)
+        .build();
+    draw.add_line([cx, cy + 0.6], [cx, cy + 5.2], fg)
+        .thickness(1.5)
+        .build();
+
+    if hovered {
+        ui.tooltip_text(tooltip);
+    }
+    clicked
 }

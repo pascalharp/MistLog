@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use mistlog_core::{ArchiveEntry, EncounterCategory};
 use nexus::imgui::{
-    ListClipper, Selectable, TableColumnFlags, TableColumnSetup, TableFlags, TableSortDirection, Ui,
+    ListClipper, Selectable, StyleColor, TableColumnFlags, TableColumnSetup, TableFlags,
+    TableSortDirection, Ui,
 };
 
 use crate::format::{
@@ -11,8 +12,9 @@ use crate::format::{
 };
 use crate::state::{EngineCommand, UiSnapshot, is_settings_open, send_command, toggle_settings};
 use crate::ui::widgets::{
-    COLOR_ACCENT_HOVER, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line,
-    disclosure_toggle, icon_button_gear, render_spinner, toggle_pill,
+    COLOR_ACCENT_HOVER, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WARN, COLOR_WIPE,
+    align_right_on_same_line, filter_pill, icon_button_gear, icon_button_refresh, render_spinner,
+    status_dot,
 };
 
 const COL_TIME: usize = 0;
@@ -27,7 +29,6 @@ pub struct SidebarState {
     show_fractals: bool,
     show_wvw: bool,
     show_other: bool,
-    more_filters_open: bool,
     sort_col: usize,
     sort_asc: bool,
     cache_key: Option<(usize, usize, u8, usize, bool)>,
@@ -41,7 +42,6 @@ impl Default for SidebarState {
             show_fractals: true,
             show_wvw: true,
             show_other: true,
-            more_filters_open: false,
             sort_col: COL_TIME,
             sort_asc: false,
             cache_key: None,
@@ -165,78 +165,118 @@ pub fn render_sidebar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) 
 }
 
 fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
-    toggle_pill(ui, "Raids", &mut state.show_raids);
-    if ui.is_item_hovered() {
-        ui.tooltip_text("Raids & Strikes");
-    }
-    ui.same_line_with_spacing(0.0, 4.0);
-    toggle_pill(ui, "Fractals", &mut state.show_fractals);
-    ui.same_line_with_spacing(0.0, 4.0);
-    toggle_pill(ui, "WvW", &mut state.show_wvw);
-    ui.same_line_with_spacing(0.0, 4.0);
-    toggle_pill(ui, "Other", &mut state.show_other);
+    let any_filtered =
+        !(state.show_raids && state.show_fractals && state.show_wvw && state.show_other);
 
-    let reset_w = ui.calc_text_size("Reset")[0] + 14.0;
-    let gear_w = ui.frame_height();
-    align_right_on_same_line(ui, reset_w + 4.0 + gear_w, 4.0);
-    if ui.button("Reset") {
-        state.reset_filters();
-    }
+    filter_pill(ui, "Raids & Strikes", &mut state.show_raids, any_filtered);
     ui.same_line_with_spacing(0.0, 4.0);
-    if icon_button_gear(
-        ui,
-        "##open_settings",
-        is_settings_open(),
-        "MistLog Settings",
-    ) {
-        toggle_settings();
+    filter_pill(ui, "Fractals", &mut state.show_fractals, any_filtered);
+    ui.same_line_with_spacing(0.0, 4.0);
+    filter_pill(ui, "WvW", &mut state.show_wvw, any_filtered);
+    ui.same_line_with_spacing(0.0, 4.0);
+    filter_pill(ui, "Other", &mut state.show_other, any_filtered);
+
+    let icon_w = ui.frame_height();
+    let right_icons_w = icon_w * 2.0 + 4.0;
+    let icons_on_top_row = ui.content_region_avail()[0] >= right_icons_w + 6.0;
+    if icons_on_top_row {
+        align_right_on_same_line(ui, right_icons_w, 4.0);
+        if icon_button_refresh(ui, "##rescan_logs", "Rescan logs folder") {
+            send_command(EngineCommand::RescanArchive);
+        }
+        ui.same_line_with_spacing(0.0, 4.0);
+        if icon_button_gear(
+            ui,
+            "##open_settings",
+            is_settings_open(),
+            "MistLog Settings",
+        ) {
+            toggle_settings();
+        }
     }
 
     state.refresh_cache(&snap.archive_entries);
-    let count_text = format!("{} logs", state.sorted_indices.len());
-    disclosure_toggle(
-        ui,
-        "##more_filters",
-        "More filter options",
-        &mut state.more_filters_open,
-    );
+    let shown = state.sorted_indices.len();
+    let total = snap.archive_entries.len();
 
-    if let Some((done, total)) = snap.batch_progress {
-        let prog_text = format!("{done}/{total} | {count_text}");
-        let group_w = 14.0 + 4.0 + ui.calc_text_size(&prog_text)[0];
-        align_right_on_same_line(ui, group_w, 6.0);
-        let cur = ui.cursor_pos();
-        ui.set_cursor_pos([cur[0], cur[1] + 2.0]);
-        render_spinner(ui, 5.0, 1.5, COLOR_ACCENT_HOVER);
-        if ui.is_item_hovered() {
-            ui.tooltip_text("Background-parsing unparsed logs while GW2EICLI is idle");
-        }
-        ui.same_line_with_spacing(0.0, 4.0);
-        ui.text_colored(COLOR_TEXT_MUTED, &prog_text);
-        if ui.is_item_hovered() {
-            ui.tooltip_text("Background-parsing unparsed logs while GW2EICLI is idle");
-        }
+    let (dot_color, dot_tip) = if snap.watcher_active {
+        (COLOR_KILL, "Live log watcher active")
     } else {
-        let count_w = ui.calc_text_size(&count_text)[0];
-        align_right_on_same_line(ui, count_w, 6.0);
-        ui.text_colored(COLOR_TEXT_MUTED, &count_text);
+        (COLOR_TEXT_MUTED, "Live log watcher inactive")
+    };
+    status_dot(ui, dot_color);
+    if ui.is_item_hovered() {
+        ui.tooltip_text(dot_tip);
+    }
+    ui.same_line_with_spacing(0.0, 4.0);
+
+    let count_text = if any_filtered {
+        format!("{shown}/{total} logs")
+    } else {
+        format!("{total} logs")
+    };
+    ui.text_colored(COLOR_TEXT_MUTED, &count_text);
+
+    if any_filtered {
+        ui.same_line_with_spacing(0.0, 6.0);
+        if ui.small_button("Reset") {
+            state.reset_filters();
+        }
     }
 
-    if state.more_filters_open {
-        ui.text_disabled("Fine-grained search, date & outcome filters arriving soon.");
-        if ui.button("Rescan") {
-            send_command(EngineCommand::RescanArchive);
+    let mut right_w = 0.0_f32;
+    let prog_text = snap.batch_progress.map(|(done, batch_total)| {
+        let t = format!("{done}/{batch_total}");
+        right_w += 14.0 + 4.0 + ui.calc_text_size(&t)[0];
+        t
+    });
+    if !icons_on_top_row {
+        if right_w > 0.0 {
+            right_w += 6.0;
         }
-        ui.same_line();
-        if snap.watcher_active {
-            ui.text_colored(COLOR_KILL, "Watcher: ON");
-        } else {
-            ui.text_disabled("Watcher: OFF");
+        right_w += right_icons_w;
+    }
+
+    if right_w > 0.0 {
+        align_right_on_same_line(ui, right_w, 6.0);
+        if let Some(text) = prog_text {
+            let cur = ui.cursor_pos();
+            ui.set_cursor_pos([cur[0], cur[1] + 2.0]);
+            render_spinner(ui, 5.0, 1.5, COLOR_ACCENT_HOVER);
+            if ui.is_item_hovered() {
+                ui.tooltip_text("Background-parsing unparsed logs while Elite Insights is idle");
+            }
+            ui.same_line_with_spacing(0.0, 4.0);
+            ui.text_colored(COLOR_TEXT_MUTED, &text);
+            if ui.is_item_hovered() {
+                ui.tooltip_text("Background-parsing unparsed logs while Elite Insights is idle");
+            }
+            if !icons_on_top_row {
+                ui.same_line_with_spacing(0.0, 6.0);
+            }
+        }
+        if !icons_on_top_row {
+            if icon_button_refresh(ui, "##rescan_logs", "Rescan logs folder") {
+                send_command(EngineCommand::RescanArchive);
+            }
+            ui.same_line_with_spacing(0.0, 4.0);
+            if icon_button_gear(
+                ui,
+                "##open_settings",
+                is_settings_open(),
+                "MistLog Settings",
+            ) {
+                toggle_settings();
+            }
         }
     }
 }
 
 fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
+    let _c1 = ui.push_style_color(StyleColor::Header, [0.24, 0.48, 0.78, 0.38]);
+    let _c2 = ui.push_style_color(StyleColor::HeaderHovered, [0.24, 0.48, 0.78, 0.48]);
+    let _c3 = ui.push_style_color(StyleColor::HeaderActive, [0.24, 0.48, 0.78, 0.56]);
+
     let flags = TableFlags::SORTABLE
         | TableFlags::ROW_BG
         | TableFlags::BORDERS_INNER_H
@@ -252,7 +292,7 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
         flags: TableColumnFlags::WIDTH_FIXED
             | TableColumnFlags::DEFAULT_SORT
             | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 78.0,
+        init_width_or_weight: 80.0,
         ..TableColumnSetup::new("Time")
     });
     ui.table_setup_column_with(TableColumnSetup {
@@ -264,13 +304,13 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     ui.table_setup_column_with(TableColumnSetup {
         name: "Dur",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_DESCENDING,
-        init_width_or_weight: 40.0,
+        init_width_or_weight: 44.0,
         ..TableColumnSetup::new("Dur")
     });
     ui.table_setup_column_with(TableColumnSetup {
         name: "Res",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_ASCENDING,
-        init_width_or_weight: 44.0,
+        init_width_or_weight: 48.0,
         ..TableColumnSetup::new("Res")
     });
     ui.table_headers_row();
@@ -307,6 +347,8 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
 
     // Col 0: Time (full-row clickable selectable, no context menu delete)
     ui.table_next_column();
+    let row_pos = ui.cursor_screen_pos();
+    let row_h = ui.text_line_height_with_spacing();
     let is_selected = snap.active_key.as_ref() == Some(&entry.key);
     let time_str = format_compact_time(entry.timestamp, entry.modified_unix_secs);
     let label = format!("{time_str}##row_{entry_idx}");
@@ -320,9 +362,34 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
     if ui.is_item_hovered() {
         render_log_tooltip(ui, entry);
     }
+    if is_selected {
+        ui.get_window_draw_list()
+            .add_rect(
+                [row_pos[0] - 4.0, row_pos[1] - 1.0],
+                [row_pos[0] - 1.0, row_pos[1] + row_h - 1.0],
+                COLOR_ACCENT_HOVER,
+            )
+            .filled(true)
+            .build();
+    }
 
-    // Col 1: Boss (plain EI fightName)
+    // Col 1: Boss (plain EI fightName + subtle gold dot when pinned)
     ui.table_next_column();
+    if entry.pinned {
+        let dot_origin = ui.cursor_screen_pos();
+        let line_h = ui.text_line_height();
+        ui.dummy([7.0, line_h]);
+        ui.get_window_draw_list()
+            .add_circle(
+                [dot_origin[0] + 2.5, dot_origin[1] + line_h * 0.5],
+                2.5,
+                COLOR_WARN,
+            )
+            .num_segments(12)
+            .filled(true)
+            .build();
+        ui.same_line_with_spacing(0.0, 3.0);
+    }
     ui.text(&entry.boss_name);
 
     // Col 2: Duration (right-aligned)
@@ -389,16 +456,24 @@ fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
         |o| {
             if o.success {
                 "KILL".to_owned()
-            } else if let Some(hp) = o.wipe_hp_percent {
-                format!("WIPE ({hp:.1}% HP left)")
             } else {
-                "WIPE".to_owned()
+                match (o.wipe_phase_name.as_deref(), o.wipe_hp_percent) {
+                    (Some(phase), Some(hp)) => format!("WIPE in {phase} ({hp:.1}% HP)"),
+                    (Some(phase), None) => format!("WIPE in {phase}"),
+                    (None, Some(hp)) => format!("WIPE ({hp:.1}% HP left)"),
+                    (None, None) => "WIPE".to_owned(),
+                }
             }
         },
     );
 
+    let pinned_line = if entry.pinned {
+        "\nPinned (protected from deletion)"
+    } else {
+        ""
+    };
     ui.tooltip_text(format!(
-        "{}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}",
+        "{}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}{pinned_line}",
         entry.boss_name, entry.category
     ));
 }

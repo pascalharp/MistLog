@@ -51,6 +51,7 @@ pub enum EngineCommand {
         open_after: bool,
     },
     DeleteSingleLog(CacheKey),
+    TogglePin(CacheKey),
     ProbeEiHealth,
     StartBatchParse {
         keys: Vec<CacheKey>,
@@ -1102,6 +1103,28 @@ impl EngineContext {
             }
             EngineCommand::DeleteSingleLog(key) => {
                 self.handle_delete_single_log(key).await;
+            }
+            EngineCommand::TogglePin(key) => {
+                if let Some(handle) = self.store_handle() {
+                    let next_pinned = self
+                        .entries
+                        .iter()
+                        .find(|e| e.key == key)
+                        .is_some_and(|e| !e.pinned);
+                    let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
+                    match handle
+                        .call(move |store| {
+                            store.set_pinned(&key, next_pinned)?;
+                            store.snapshot(logs_dir.as_deref())
+                        })
+                        .await
+                    {
+                        Ok(snap) => self.apply_store_snapshot(snap),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to toggle log pin state");
+                        }
+                    }
+                }
             }
             EngineCommand::ProbeEiHealth => {
                 self.handle_probe_ei_health().await;
