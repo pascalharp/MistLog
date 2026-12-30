@@ -1,5 +1,6 @@
 # Rust build outputs & caches
 /target/
+/dist/
 **/*.rs.bk
 .xwin-cache/
 *.profraw

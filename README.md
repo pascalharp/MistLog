@@ -33,7 +33,7 @@ Once v1.0 is released:
 
 ### Project layout
 
-- `crates/mistlog-core`: Log discovery, Elite Insights runner, report parser, local cache, and uploaders (runs and tests natively on Linux and Windows).
+- `crates/mistlog-core`: Log discovery, Elite Insights runner, report parser, local SQLite cache, and uploaders (targets `x86_64-pc-windows-msvc`; runs natively on Windows and under Wine on Linux).
 - `crates/mistlog-addon`: The Nexus DLL (`mistlog.dll`, Windows `x86_64-pc-windows-msvc`) and ImGui UI.
 - `crates/mistlog-cli`: Small dev-only command-line tool for testing logs locally without launching Guild Wars 2.
 
@@ -41,21 +41,29 @@ Once v1.0 is released:
 
 - Rust (`rustc`, `cargo`, `rustfmt`, `clippy`)
 - [`just`](https://github.com/casey/just)
-- [`uv`](https://docs.astral.sh/uv/) (for helper scripts in `scripts/`)
-- To build the Windows DLL from Linux:
+- **Native Windows:** `cargo` and `just` work directly with no extra setup.
+- **Linux cross-development:** Install `wine` and add the Windows MSVC target + `cargo-xwin`:
   ```bash
   rustup target add x86_64-pc-windows-msvc
   cargo install cargo-xwin
+  ```
+  In editors using `rust-analyzer` on Linux, configure:
+  ```json
+  "rust-analyzer.check.overrideCommand": [
+    "cargo", "xwin", "clippy", "--workspace", "--all-targets", "--message-format=json"
+  ]
   ```
 
 ### Commands
 
 ```bash
-just check      # Format check, clippy, and tests (Linux crates)
-just check-win  # Windows MSVC clippy check for mistlog-addon
-just build-win  # Build release mistlog_addon.dll from Linux
-just deploy     # Build and copy mistlog.dll to GW2_ADDONS_DIR (see .env.example)
-just deny       # Check dependency advisories and licenses
+just check          # Format check, clippy, and tests (native on Windows, Wine on Linux)
+just build          # Build release mistlog.dll
+just deploy         # Build and copy mistlog.dll to GW2_ADDONS_DIR (see .env.example)
+just cli            # Run mistlog-cli (native on Windows, Wine on Linux)
+just dist           # Stage dist/mistlog.dll and dist/mistlog.dll.sha256
+just ci             # Full CI gate: fmt-check, lint, test, deny, build
+just deny           # Check dependency advisories and licenses
 ```
 
 ## License
