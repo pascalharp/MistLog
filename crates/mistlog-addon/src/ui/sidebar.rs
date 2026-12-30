@@ -336,6 +336,8 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
             COLOR_WIPE
         };
         render_right_aligned_text(ui, &res, color);
+    } else if entry.parse_error.is_some() {
+        render_right_aligned_text(ui, "N/A", COLOR_TEXT_MUTED);
     } else {
         render_right_aligned_text(ui, "-", COLOR_TEXT_MUTED);
     }
@@ -365,7 +367,12 @@ fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
         },
     );
     let outcome = entry.outcome.as_ref().map_or_else(
-        || "Unparsed".to_owned(),
+        || {
+            entry.parse_error.as_ref().map_or_else(
+                || "Unparsed".to_owned(),
+                |err| format!("Unparseable ({err})"),
+            )
+        },
         |o| {
             if o.success {
                 "KILL".to_owned()

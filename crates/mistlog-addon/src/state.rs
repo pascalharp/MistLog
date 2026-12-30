@@ -598,6 +598,7 @@ impl EngineContext {
             .iter()
             .filter(|entry| {
                 entry.outcome.is_none()
+                    && entry.parse_error.is_none()
                     && self
                         .config
                         .eligible_for_backlog_parse(entry.category, entry.size_bytes)
@@ -975,7 +976,26 @@ impl EngineContext {
                         Err(err) => Err(MistLogError::TaskJoin(err.to_string())),
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    if let Some(summary) = err.permanent_error_summary()
+                        && let Some(handle) = store_handle
+                    {
+                        let err_key = key.clone();
+                        match handle
+                            .call(move |store| {
+                                let _ = store.set_parse_error(&err_key, Some(&summary))?;
+                                store.snapshot(logs_dir.as_deref())
+                            })
+                            .await
+                        {
+                            Ok(snap) => snapshot = Some(snap),
+                            Err(db_err) => {
+                                tracing::warn!(error = %db_err, "failed to persist parse_error in mistlog.db");
+                            }
+                        }
+                    }
+                    Err(err)
+                }
             };
 
             let _ = tx.send(InternalEvent::ParseFinished {
@@ -1072,7 +1092,7 @@ impl EngineContext {
                 self.handle_select_log(key).await;
             }
             EngineCommand::ParseLog { key, priority } => {
-                self.handle_parse_request(key, priority, false, false);
+                self.handle_parse_request(key, priority, true, false);
             }
             EngineCommand::GenerateHtml { key, open_after } => {
                 self.handle_generate_html(key, open_after).await;
@@ -1173,7 +1193,12 @@ impl EngineContext {
             snap.active_report = None;
         });
 
+        let has_parse_error = self
+            .entries
+            .iter()
+            .any(|entry| entry.key == key && entry.parse_error.is_some());
         if self.config.parse_on_select
+            && !has_parse_error
             && matches!(self.ei_status, Some(EiRuntimeStatus::Ready { .. }))
         {
             self.handle_parse_request(key, JobPriority::High, true, false);
@@ -1684,6 +1709,9 @@ impl EngineContext {
                         snap.parse_error = Some(err.to_string());
                     }
                 });
+                if let Some(snap) = snapshot {
+                    self.apply_store_snapshot(snap);
+                }
             }
         }
         self.publish_batch_progress();
@@ -1784,6 +1812,9 @@ impl EngineContext {
                         snap.parse_error = Some(err.to_string());
                     }
                 });
+                if let Some(snap) = snapshot {
+                    self.apply_store_snapshot(snap);
+                }
             }
         }
         self.maybe_spawn_next_job();
@@ -1874,7 +1905,27 @@ async fn run_batch_consumer(
                     Err(err) => Err(MistLogError::TaskJoin(err.to_string())),
                 }
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                if let Some(summary) = err.permanent_error_summary()
+                    && let Some(ref handle) = store_handle
+                {
+                    let err_key = key.clone();
+                    let logs_dir_clone = logs_dir.clone();
+                    match handle
+                        .call(move |store| {
+                            let _ = store.set_parse_error(&err_key, Some(&summary))?;
+                            store.snapshot(logs_dir_clone.as_deref())
+                        })
+                        .await
+                    {
+                        Ok(snap) => snapshot = Some(snap),
+                        Err(db_err) => {
+                            tracing::warn!(error = %db_err, "failed to persist batch parse_error in mistlog.db");
+                        }
+                    }
+                }
+                Err(err)
+            }
         };
         let _ = consumer_tx.send(InternalEvent::BatchItemFinished {
             key,

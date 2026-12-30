@@ -86,7 +86,8 @@ pub fn render_summary(
     if let Some(err) = &snap.delete_error {
         ui.text_colored(COLOR_WIPE, format!("Delete failed: {err}"));
     }
-    if let Some(err) = &snap.parse_error {
+    let show_transient_parse_error = selected_entry.is_none_or(|e| e.parse_error.is_none());
+    if show_transient_parse_error && let Some(err) = &snap.parse_error {
         ui.text_colored(COLOR_WIPE, err);
     }
 
@@ -280,6 +281,8 @@ fn render_encounter_banner(ui: &Ui<'_>, entry: &ArchiveEntry, snap: &UiSnapshot)
     } else if let Some(o) = &entry.outcome {
         let color = if o.success { COLOR_KILL } else { COLOR_WIPE };
         (format_banner_outcome(o.success, o.wipe_hp_percent), color)
+    } else if entry.parse_error.is_some() {
+        ("Unparseable".to_owned(), COLOR_TEXT_MUTED)
     } else {
         ("Unparsed".to_owned(), COLOR_TEXT_MUTED)
     };
@@ -332,6 +335,11 @@ fn render_body(
             "Parsing encounter summary...",
             "Running GW2EICLI in background",
         );
+        return;
+    }
+
+    if let Some(err) = &entry.parse_error {
+        render_centered_parse_error(ui, &entry.key, err, snap.ei_status.as_ref());
         return;
     }
 
@@ -402,6 +410,48 @@ fn render_centered_spinner(ui: &Ui<'_>, title: &str, subtitle: &str) {
         ui.cursor_pos()[1],
     ]);
     ui.text_colored(COLOR_TEXT_MUTED, subtitle);
+}
+
+fn render_centered_parse_error(
+    ui: &Ui<'_>,
+    key: &CacheKey,
+    err: &str,
+    ei_status: Option<&EiRuntimeStatus>,
+) {
+    let avail = ui.content_region_avail();
+    let cur = ui.cursor_pos();
+    ui.set_cursor_pos([cur[0], cur[1] + ((avail[1] - 84.0) * 0.42).max(16.0)]);
+
+    let title = "Could not parse combat log";
+    let tw = ui.calc_text_size(title)[0];
+    ui.set_cursor_pos([
+        cur[0] + ((avail[0] - tw) * 0.5).max(0.0),
+        ui.cursor_pos()[1],
+    ]);
+    ui.text_colored(COLOR_TEXT_MUTED, title);
+
+    let ew = ui.calc_text_size(err)[0].min((avail[0] - 32.0).max(120.0));
+    ui.set_cursor_pos([
+        cur[0] + ((avail[0] - ew) * 0.5).max(0.0),
+        ui.cursor_pos()[1],
+    ]);
+    ui.text_disabled(err);
+
+    if matches!(ei_status, Some(EiRuntimeStatus::Ready { .. })) {
+        ui.dummy([0.0, 8.0]);
+        let label = "Retry Parse";
+        let bw = ui.calc_text_size(label)[0] + 24.0;
+        ui.set_cursor_pos([
+            cur[0] + ((avail[0] - bw) * 0.5).max(0.0),
+            ui.cursor_pos()[1],
+        ]);
+        if ui.button(label) {
+            send_command(EngineCommand::ParseLog {
+                key: key.clone(),
+                priority: JobPriority::High,
+            });
+        }
+    }
 }
 
 fn render_centered_parse_prompt(ui: &Ui<'_>, key: &CacheKey) {
