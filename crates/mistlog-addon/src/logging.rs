@@ -2,26 +2,18 @@ use std::fmt::{self, Write as _};
 
 use tracing::field::{Field, Visit};
 
-#[cfg(windows)]
 use mistlog_core::constants::ADDON_NAME;
-#[cfg(windows)]
 use nexus::log::{LogLevel, log as nexus_log};
-#[cfg(windows)]
 use tracing::{Event, Level, Subscriber};
-#[cfg(windows)]
 use tracing_subscriber::EnvFilter;
-#[cfg(windows)]
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-#[cfg(windows)]
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct NexusFieldVisitor {
     message: String,
     fields: String,
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl NexusFieldVisitor {
     fn new() -> Self {
         Self {
@@ -77,10 +69,8 @@ impl Visit for NexusFieldVisitor {
     }
 }
 
-#[cfg(windows)]
 struct NexusLogLayer;
 
-#[cfg(windows)]
 impl<S: Subscriber> Layer<S> for NexusLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let metadata = event.metadata();
@@ -101,7 +91,6 @@ impl<S: Subscriber> Layer<S> for NexusLogLayer {
 
 /// Initializes a global `tracing` subscriber forwarding logs to Raidcore Nexus.
 /// Safe to call across hot-reloads: subsequent calls are ignored without panicking.
-#[cfg(windows)]
 pub fn init_nexus_tracing() {
     let default_directive = if cfg!(debug_assertions) {
         "mistlog_core=debug,mistlog=debug,info"

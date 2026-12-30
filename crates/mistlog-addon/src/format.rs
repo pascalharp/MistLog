@@ -2,7 +2,6 @@ use std::path::Path;
 
 use mistlog_core::{CachedOutcome, LogTimestamp};
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_compact_time(ts: Option<LogTimestamp>, modified_unix_secs: u64) -> String {
     if let Some(t) = ts {
         format!("{:02}-{:02} {:02}:{:02}", t.month, t.day, t.hour, t.minute)
@@ -13,7 +12,6 @@ pub fn format_compact_time(ts: Option<LogTimestamp>, modified_unix_secs: u64) ->
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_full_time(ts: Option<LogTimestamp>, time_start_std: Option<&str>) -> String {
     if let Some(t) = ts {
         return t.to_string();
@@ -24,7 +22,6 @@ pub fn format_full_time(ts: Option<LogTimestamp>, time_start_std: Option<&str>) 
     "Unknown".to_owned()
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_duration_mmss(duration_ms: u64) -> String {
     let total_secs = duration_ms / 1000;
     let mins = total_secs / 60;
@@ -32,7 +29,6 @@ pub fn format_duration_mmss(duration_ms: u64) -> String {
     format!("{mins}:{secs:02}")
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_duration_long(duration_ms: u64) -> String {
     let total_secs = duration_ms / 1000;
     let mins = total_secs / 60;
@@ -44,7 +40,6 @@ pub fn format_duration_long(duration_ms: u64) -> String {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_u64_thousands(value: u64) -> String {
     let digits = value.to_string();
     let len = digits.len();
@@ -61,7 +56,6 @@ pub fn format_u64_thousands(value: u64) -> String {
     out
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_res_cell(outcome: &CachedOutcome) -> String {
     if outcome.success {
         "KILL".to_owned()
@@ -72,7 +66,6 @@ pub fn format_res_cell(outcome: &CachedOutcome) -> String {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_banner_outcome(success: bool, wipe_hp_percent: Option<f32>) -> String {
     if success {
         "KILL".to_owned()
@@ -84,7 +77,6 @@ pub fn format_banner_outcome(success: bool, wipe_hp_percent: Option<f32>) -> Str
 }
 
 /// Converts a local filesystem path into a browser-compatible `file://` URL.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn format_local_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let normalized = raw.replace('\\', "/");
@@ -106,7 +98,6 @@ pub fn format_local_file_url(path: &Path) -> String {
 
 /// Sort key ordering Kills first (`-1.0`), then wipes from lowest remaining HP% to highest,
 /// then wipes without HP% (`101.0`), then unparsed entries (`200.0`).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn outcome_sort_key(outcome: Option<&CachedOutcome>) -> f32 {
     match outcome {
         Some(o) if o.success => -1.0,

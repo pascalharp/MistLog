@@ -1,13 +1,9 @@
 use mistlog_core::Profession;
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub const TEX_QUICK_ACCESS: &str = "TEX_MISTLOG_QA";
-#[cfg_attr(not(windows), allow(dead_code))]
 pub const TEX_QUICK_ACCESS_HOVER: &str = "TEX_MISTLOG_QA_HOVER";
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const QUICK_ACCESS_PNG: &[u8] = include_bytes!("../../../assets/icons/quick_access.png");
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const QUICK_ACCESS_HOVER_PNG: &[u8] =
     include_bytes!("../../../assets/icons/quick_access_hover.png");
 
@@ -76,7 +72,6 @@ pub fn quick_access_hover_bytes() -> &'static [u8] {
 }
 
 #[allow(clippy::too_many_lines)]
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn profession_asset(spec: &Profession) -> Option<(&'static str, &'static [u8])> {
     Some(match spec {
         // Guardian
@@ -327,21 +322,18 @@ pub fn boon_asset(boon: BoonIcon) -> (&'static str, &'static [u8]) {
 }
 
 /// Preloads the two Quick Access top-bar icons asynchronously during addon `load()`.
-#[cfg(windows)]
 pub fn preload_quick_access_textures() {
     nexus::texture::load_texture_from_memory(TEX_QUICK_ACCESS, QUICK_ACCESS_PNG, None);
     nexus::texture::load_texture_from_memory(TEX_QUICK_ACCESS_HOVER, QUICK_ACCESS_HOVER_PNG, None);
 }
 
 /// Lazily resolves a profession or elite specialization icon as an `imgui::TextureId`.
-#[cfg(windows)]
 pub fn profession_texture(spec: &Profession) -> Option<nexus::imgui::TextureId> {
     let (id, bytes) = profession_asset(spec)?;
     nexus::texture::get_texture_or_create_from_memory(id, bytes).map(|tex| tex.id())
 }
 
 /// Lazily resolves a core boon icon as an `imgui::TextureId`.
-#[cfg(windows)]
 #[allow(dead_code)]
 pub fn boon_texture(boon: BoonIcon) -> Option<nexus::imgui::TextureId> {
     let (id, bytes) = boon_asset(boon);

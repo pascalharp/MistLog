@@ -2,12 +2,9 @@ mod format;
 mod logging;
 mod textures;
 
-#[cfg(windows)]
 mod state;
-#[cfg(windows)]
 mod ui;
 
-#[cfg(windows)]
 mod addon {
     use std::ffi::c_char;
 
