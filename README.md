@@ -59,7 +59,8 @@ Once v1.0 is released:
 ```bash
 just check          # Format check, clippy, and tests (native on Windows, Wine on Linux)
 just build          # Build release mistlog.dll
-just deploy         # Build and copy mistlog.dll to GW2_ADDONS_DIR (see .env.example)
+just deploy          # Build and copy mistlog.dll to GW2_ADDONS_DIR (see .env.example)
+just reload          # Build and hot-reload mistlog.dll in a running GW2 client via mistlog.dll.update
 just cli            # Run mistlog-cli (native on Windows, Wine on Linux)
 just dist           # Stage dist/mistlog.dll and dist/mistlog.dll.sha256
 just ci             # Full CI gate: fmt-check, lint, test, deny, build

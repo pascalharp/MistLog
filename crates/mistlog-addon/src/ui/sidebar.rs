@@ -9,10 +9,10 @@ use nexus::imgui::{
 use crate::format::{
     format_compact_time, format_duration_mmss, format_full_time, format_res_cell, outcome_sort_key,
 };
-use crate::state::{EngineCommand, UiSnapshot, send_command};
+use crate::state::{EngineCommand, UiSnapshot, is_settings_open, send_command, toggle_settings};
 use crate::ui::widgets::{
     COLOR_ACCENT_HOVER, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line,
-    disclosure_toggle, render_spinner, toggle_pill,
+    disclosure_toggle, icon_button_gear, render_spinner, toggle_pill,
 };
 
 const COL_TIME: usize = 0;
@@ -166,6 +166,9 @@ pub fn render_sidebar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) 
 
 fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     toggle_pill(ui, "Raids", &mut state.show_raids);
+    if ui.is_item_hovered() {
+        ui.tooltip_text("Raids & Strikes");
+    }
     ui.same_line_with_spacing(0.0, 4.0);
     toggle_pill(ui, "Fractals", &mut state.show_fractals);
     ui.same_line_with_spacing(0.0, 4.0);
@@ -174,9 +177,19 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     toggle_pill(ui, "Other", &mut state.show_other);
 
     let reset_w = ui.calc_text_size("Reset")[0] + 14.0;
-    align_right_on_same_line(ui, reset_w, 4.0);
+    let gear_w = ui.frame_height();
+    align_right_on_same_line(ui, reset_w + 4.0 + gear_w, 4.0);
     if ui.button("Reset") {
         state.reset_filters();
+    }
+    ui.same_line_with_spacing(0.0, 4.0);
+    if icon_button_gear(
+        ui,
+        "##open_settings",
+        is_settings_open(),
+        "MistLog Settings",
+    ) {
+        toggle_settings();
     }
 
     state.refresh_cache(&snap.archive_entries);

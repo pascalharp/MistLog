@@ -8,8 +8,9 @@ use std::sync::{Mutex, PoisonError};
 use nexus::imgui::{ChildWindow, Condition, MouseCursor, Ui, Window};
 
 use crate::state::{
-    WINDOW_MAIN_TITLE, WINDOW_SUMMARY_TITLE, dock_summary, is_main_open, is_summary_undocked,
-    is_undocked_open, set_main_open, set_undocked_open, undock_summary, with_snapshot_try_read,
+    WINDOW_MAIN_TITLE, WINDOW_SETTINGS_TITLE, WINDOW_SUMMARY_TITLE, dock_summary, is_main_open,
+    is_settings_open, is_summary_undocked, is_undocked_open, set_main_open, set_settings_open,
+    set_undocked_open, undock_summary, with_snapshot_try_read,
 };
 use crate::ui::sidebar::{SidebarState, render_sidebar};
 use crate::ui::summary::{SummaryAction, SummaryUiState, render_summary};
@@ -56,10 +57,26 @@ pub fn render_windows(ui: &Ui<'_>) {
     if is_summary_undocked() && is_undocked_open() {
         render_undocked_summary_window(ui, layout);
     }
+    if is_settings_open() {
+        render_settings_window(ui);
+    }
 }
 
 pub fn render_options(ui: &Ui<'_>) {
-    options::render_options(ui);
+    options::render_options_panel(ui, true);
+}
+
+fn render_settings_window(ui: &Ui<'_>) {
+    let mut open = true;
+    Window::new(WINDOW_SETTINGS_TITLE)
+        .size([660.0, 560.0], Condition::FirstUseEver)
+        .opened(&mut open)
+        .build(ui, || {
+            options::render_options_panel(ui, false);
+        });
+    if !open {
+        set_settings_open(false);
+    }
 }
 
 fn render_main_window(ui: &Ui<'_>, layout: &mut UiLayoutState) {

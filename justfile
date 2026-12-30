@@ -95,6 +95,32 @@ deploy: build
   cp -f "{{release_dll}}" "${dest}"
   echo "Deployed ${dest}"
 
+# Build release mistlog.dll and stage mistlog.dll.update for Nexus hot-reload (Windows)
+[windows]
+reload: build
+  if ([string]::IsNullOrWhiteSpace($env:GW2_ADDONS_DIR)) { Write-Error "GW2_ADDONS_DIR is not set (export it or define it in .env; see .env.example)"; exit 1 }
+  if (-not (Test-Path -LiteralPath $env:GW2_ADDONS_DIR -PathType Container)) { Write-Error "GW2_ADDONS_DIR does not exist: $($env:GW2_ADDONS_DIR)"; exit 1 }
+  $dest = Join-Path $env:GW2_ADDONS_DIR "mistlog.dll.update"
+  Copy-Item -LiteralPath "{{release_dll}}" -Destination $dest -Force
+  Write-Output "Staged hot-reload $dest"
+
+# Build release mistlog.dll and stage mistlog.dll.update for Nexus hot-reload (Unix)
+[unix]
+reload: build
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [[ -z "${GW2_ADDONS_DIR:-}" ]]; then
+    echo "error: GW2_ADDONS_DIR is not set (export it or define it in .env; see .env.example)" >&2
+    exit 1
+  fi
+  if [[ ! -d "${GW2_ADDONS_DIR}" ]]; then
+    echo "error: GW2_ADDONS_DIR does not exist: ${GW2_ADDONS_DIR}" >&2
+    exit 1
+  fi
+  dest="${GW2_ADDONS_DIR}/mistlog.dll.update"
+  cp -f "{{release_dll}}" "${dest}"
+  echo "Staged hot-reload ${dest}"
+
 # Stage release mistlog.dll and SHA-256 checksum into dist/ (Windows)
 [windows]
 dist: build

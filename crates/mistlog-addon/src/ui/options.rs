@@ -4,14 +4,20 @@ use std::time::{Duration, Instant};
 
 use mistlog_core::constants::DOTNET_DOWNLOAD_URL;
 use mistlog_core::{AppConfig, EiRuntimeStatus, LogDirSource, open_in_shell};
-use nexus::imgui::{TreeNodeFlags, Ui};
+use nexus::imgui::{TableColumnFlags, TableColumnSetup, TableFlags, TreeNodeFlags, Ui};
 
 use crate::state::{
-    EngineCommand, UiSnapshot, dock_summary, is_summary_undocked, send_command, toggle_main,
-    undock_summary, with_snapshot_try_read,
+    EngineCommand, UiSnapshot, dock_summary, is_main_open, is_summary_undocked, send_command,
+    toggle_main, undock_summary, with_snapshot_try_read,
+};
+use crate::ui::widgets::{
+    COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line,
+    disabled_button_with_tooltip, help_marker, section_header, status_dot,
 };
 
-struct OptionsDraft {
+const COLOR_WARN: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
+
+struct OptionsInputState {
     synced_revision: u64,
     custom_logs_dir: String,
     custom_ei_path: String,
@@ -21,12 +27,11 @@ struct OptionsDraft {
     cache_max_entries: i32,
     cache_max_mb: i32,
     html_cache_max_mb: i32,
-    dirty: bool,
     copied_until: Option<Instant>,
     shell_error: Option<String>,
 }
 
-impl OptionsDraft {
+impl OptionsInputState {
     fn new() -> Self {
         Self {
             synced_revision: u64::MAX,
@@ -38,7 +43,6 @@ impl OptionsDraft {
             cache_max_entries: 200,
             cache_max_mb: 100,
             html_cache_max_mb: 500,
-            dirty: false,
             copied_until: None,
             shell_error: None,
         }
@@ -60,24 +64,10 @@ impl OptionsDraft {
         self.cache_max_entries = usize_to_i32(cfg.cache_max_entries);
         self.cache_max_mb = u64_to_i32(cfg.cache_max_mb);
         self.html_cache_max_mb = u64_to_i32(cfg.html_cache_max_mb);
-        self.dirty = false;
-    }
-
-    fn apply_into(&self, base: &AppConfig) -> AppConfig {
-        let mut next = base.clone();
-        next.custom_logs_dir = opt_path(&self.custom_logs_dir);
-        next.custom_ei_path = opt_path(&self.custom_ei_path);
-        next.max_auto_parse_mb = i32_to_u64(self.max_auto_parse_mb);
-        next.max_backlog_parse_count = i32_to_usize(self.max_backlog_parse_count);
-        next.ei_memory_limit_mb = i32_to_u64(self.ei_memory_limit_mb).max(256);
-        next.cache_max_entries = i32_to_usize(self.cache_max_entries);
-        next.cache_max_mb = i32_to_u64(self.cache_max_mb);
-        next.html_cache_max_mb = i32_to_u64(self.html_cache_max_mb);
-        next
     }
 }
 
-static DRAFT: Mutex<Option<OptionsDraft>> = Mutex::new(None);
+static INPUT_STATE: Mutex<Option<OptionsInputState>> = Mutex::new(None);
 
 fn opt_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
@@ -100,55 +90,63 @@ fn i32_to_usize(v: i32) -> usize {
     usize::try_from(v.max(0)).unwrap_or(0)
 }
 
-pub fn render_options(ui: &Ui<'_>) {
-    let mut draft_guard = DRAFT.lock().unwrap_or_else(PoisonError::into_inner);
-    let draft = draft_guard.get_or_insert_with(OptionsDraft::new);
+fn auto_save_int(
+    ui: &Ui<'_>,
+    id: &str,
+    width: f32,
+    value: &mut i32,
+    step: i32,
+    step_fast: i32,
+    min_val: i32,
+) -> bool {
+    let _w = ui.push_item_width(width);
+    let edited = ui
+        .input_int(id, value)
+        .step(step)
+        .step_fast(step_fast)
+        .build();
+    *value = (*value).max(min_val);
+    ui.is_item_deactivated_after_edit() || (edited && !ui.is_item_active())
+}
+
+fn send_if_changed(current: &AppConfig, next: AppConfig) {
+    if &next != current {
+        send_command(EngineCommand::ApplyConfig(next));
+    }
+}
+
+pub fn render_options_panel(ui: &Ui<'_>, show_window_shortcuts: bool) {
+    let scope_id = if show_window_shortcuts {
+        "nexus_opts"
+    } else {
+        "standalone_opts"
+    };
+    let _id = ui.push_id(scope_id);
+
+    let mut guard = INPUT_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = guard.get_or_insert_with(OptionsInputState::new);
 
     let rendered = with_snapshot_try_read(|snap| {
-        if !draft.dirty && draft.synced_revision != snap.config_revision {
-            draft.sync_from(&snap.config, snap.config_revision);
+        if !ui.is_any_item_active() && state.synced_revision != snap.config_revision {
+            state.sync_from(&snap.config, snap.config_revision);
         }
 
-        ui.text(format!("MistLog v{}", env!("CARGO_PKG_VERSION")));
-        ui.same_line();
-        if snap.watcher_active {
-            ui.text_colored([0.45, 0.90, 0.55, 1.0], "| Watcher: Active");
-        } else {
-            ui.text_disabled("| Watcher: Inactive");
-        }
+        render_header_bar(ui, snap, show_window_shortcuts);
         ui.separator();
 
-        render_paths_section(ui, snap, draft);
+        render_status_and_folders(ui, snap, state);
         ui.separator();
 
-        render_ei_section(ui, snap, draft);
+        render_auto_parse_section(ui, &snap.config, state);
         ui.separator();
 
-        render_auto_parse_section(ui, &snap.config);
+        render_display_and_html_section(ui, &snap.config);
         ui.separator();
 
-        render_display_section(ui, &snap.config);
+        render_storage_and_cache_section(ui, snap, state);
         ui.separator();
 
-        render_limits_and_cache_section(ui, snap, draft);
-        ui.separator();
-
-        if ui.button("Toggle MistLog") {
-            toggle_main();
-        }
-        ui.same_line();
-        let dock_label = if is_summary_undocked() {
-            "Dock Encounter Summary"
-        } else {
-            "Undock Encounter Summary"
-        };
-        if ui.button(dock_label) {
-            if is_summary_undocked() {
-                dock_summary();
-            } else {
-                undock_summary();
-            }
-        }
+        render_advanced_section(ui, &snap.config, state);
     });
 
     if rendered.is_none() {
@@ -156,71 +154,139 @@ pub fn render_options(ui: &Ui<'_>) {
     }
 }
 
-fn render_paths_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
-    ui.text("ArcDPS Logs & Paths");
+fn render_header_bar(ui: &Ui<'_>, snap: &UiSnapshot, show_window_shortcuts: bool) {
+    ui.text(format!("MistLog v{}", env!("CARGO_PKG_VERSION")));
 
-    match &snap.resolved_logs_dir {
-        Some(resolved) => {
-            let source = match resolved.source {
-                LogDirSource::CustomConfig => "custom config",
-                LogDirSource::ArcDpsIni => "arcdps.ini",
-                LogDirSource::DefaultDocuments => "default Documents",
-            };
-            ui.text_wrapped(format!(
-                "Active Logs ({source}): {}",
-                resolved.path.display()
-            ));
+    ui.same_line_with_spacing(0.0, 12.0);
+    if snap.watcher_active {
+        status_dot(ui, COLOR_KILL);
+        ui.same_line_with_spacing(0.0, 2.0);
+        ui.text_colored(COLOR_KILL, "Watching Logs");
+    } else {
+        status_dot(ui, COLOR_TEXT_MUTED);
+        ui.same_line_with_spacing(0.0, 2.0);
+        ui.text_disabled("Watcher Inactive");
+    }
+
+    ui.same_line_with_spacing(0.0, 12.0);
+    let (ei_dot, ei_label) = match &snap.ei_status {
+        None => (COLOR_TEXT_MUTED, "Checking Elite Insights...".to_owned()),
+        Some(EiRuntimeStatus::Ready { version, .. }) => {
+            let ver = version.as_deref().unwrap_or("unknown");
+            (COLOR_KILL, format!("Elite Insights Ready ({ver})"))
         }
-        None => {
-            ui.text_disabled("Active Logs: unresolved");
+        Some(EiRuntimeStatus::NotInstalled) => {
+            (COLOR_WARN, "Elite Insights Not Installed".to_owned())
         }
+        Some(EiRuntimeStatus::DotNetMissing { .. }) => (COLOR_WIPE, ".NET 10 Missing".to_owned()),
+        Some(EiRuntimeStatus::LaunchFailed { .. }) => {
+            (COLOR_WIPE, "Elite Insights Error".to_owned())
+        }
+    };
+    status_dot(ui, ei_dot);
+    ui.same_line_with_spacing(0.0, 2.0);
+    ui.text_colored(ei_dot, &ei_label);
+
+    if !show_window_shortcuts {
+        return;
     }
 
-    if let Some(err) = &snap.logs_error {
-        ui.text_colored([1.0, 0.45, 0.45, 1.0], err);
-    }
+    let toggle_label = if is_main_open() {
+        "Close MistLog"
+    } else {
+        "Open MistLog"
+    };
+    let dock_label = if is_summary_undocked() {
+        "Dock Summary"
+    } else {
+        "Undock Summary"
+    };
+    let group_w = ui.calc_text_size(toggle_label)[0] + ui.calc_text_size(dock_label)[0] + 36.0;
+    align_right_on_same_line(ui, group_w, 8.0);
 
-    if ui.button("Rescan Logs") {
-        send_command(EngineCommand::RescanArchive);
+    if ui.button(toggle_label) {
+        toggle_main();
     }
-
-    let _width = ui.push_item_width(-180.0);
-    if ui
-        .input_text("Custom Logs Dir", &mut draft.custom_logs_dir)
-        .hint("Empty = auto-detect via arcdps.ini / Documents")
-        .build()
-    {
-        draft.dirty = true;
-    }
-    if ui
-        .input_text("Custom GW2EICLI Path", &mut draft.custom_ei_path)
-        .hint("Empty = managed <addon_dir>/ei/")
-        .build()
-    {
-        draft.dirty = true;
+    ui.same_line_with_spacing(0.0, 6.0);
+    if ui.button(dock_label) {
+        if is_summary_undocked() {
+            dock_summary();
+        } else {
+            undock_summary();
+        }
     }
 }
 
-fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
-    ui.text("Elite Insights (GW2EICLI)");
+fn render_status_and_folders(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
+    section_header(ui, "STATUS & FOLDERS");
 
+    if let Some(_table) = ui.begin_table_with_flags("##status_table", 2, TableFlags::empty()) {
+        ui.table_setup_column_with(TableColumnSetup {
+            name: "Label",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 140.0,
+            ..TableColumnSetup::new("Label")
+        });
+        ui.table_setup_column_with(TableColumnSetup {
+            name: "Value",
+            flags: TableColumnFlags::WIDTH_STRETCH,
+            init_width_or_weight: 1.0,
+            ..TableColumnSetup::new("Value")
+        });
+
+        // Row 1: Combat Logs
+        ui.table_next_row();
+        ui.table_next_column();
+        ui.text_colored(COLOR_TEXT_MUTED, "Combat Logs");
+
+        ui.table_next_column();
+        match &snap.resolved_logs_dir {
+            Some(resolved) => {
+                let source = match resolved.source {
+                    LogDirSource::CustomConfig => "Custom",
+                    LogDirSource::ArcDpsIni => "arcdps.ini",
+                    LogDirSource::DefaultDocuments => "Auto-detected",
+                };
+                ui.text_wrapped(format!("{} ({source})", resolved.path.display()));
+            }
+            None => ui.text_disabled("Folder not found"),
+        }
+        if let Some(err) = &snap.logs_error {
+            ui.text_colored(COLOR_WIPE, err);
+        }
+        ui.same_line_with_spacing(0.0, 10.0);
+        if ui.button("Rescan Folder") {
+            send_command(EngineCommand::RescanArchive);
+        }
+
+        // Row 2: Elite Insights
+        ui.table_next_row();
+        ui.table_next_column();
+        ui.text_colored(COLOR_TEXT_MUTED, "Elite Insights");
+
+        ui.table_next_column();
+        render_ei_controls(ui, snap, state);
+    }
+}
+
+fn render_ei_controls(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
     match &snap.ei_status {
-        None => ui.text_disabled("Status: checking..."),
+        None => ui.text_disabled("Checking installation..."),
         Some(EiRuntimeStatus::Ready { version, .. }) => {
             let label = version.as_deref().unwrap_or("unknown version");
-            ui.text_colored([0.45, 0.90, 0.55, 1.0], format!("Status: Ready ({label})"));
+            ui.text_colored(COLOR_KILL, format!("Ready ({label})"));
         }
         Some(EiRuntimeStatus::NotInstalled) => {
-            ui.text_colored([0.95, 0.80, 0.35, 1.0], "Status: Not installed");
+            ui.text_colored(COLOR_WARN, "Not installed");
         }
         Some(EiRuntimeStatus::DotNetMissing { details, .. }) => {
-            ui.text_colored([1.0, 0.45, 0.45, 1.0], "Status: .NET 10 runtime missing");
+            ui.text_colored(COLOR_WIPE, ".NET 10 runtime missing");
             if ui.collapsing_header("Details##dotnet_details", TreeNodeFlags::empty()) {
                 ui.text_wrapped(details);
             }
         }
         Some(EiRuntimeStatus::LaunchFailed { details }) => {
-            ui.text_colored([1.0, 0.45, 0.45, 1.0], "Status: Launch failed");
+            ui.text_colored(COLOR_WIPE, "Launch failed");
             if ui.collapsing_header("Details##launch_details", TreeNodeFlags::empty()) {
                 ui.text_wrapped(details);
             }
@@ -230,18 +296,19 @@ fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
     if snap.ei_update_available
         && let Some(release) = &snap.ei_latest_release
     {
+        ui.same_line_with_spacing(0.0, 10.0);
         ui.text_colored(
-            [0.95, 0.80, 0.35, 1.0],
+            COLOR_WARN,
             format!("Update available: {}", release.tag_name),
         );
     }
 
     if snap.ei_install_in_progress {
-        ui.text_disabled("Installing / updating GW2EICLI...");
+        ui.text_disabled("Installing / updating Elite Insights...");
     } else {
         let mut need_same_line = false;
         if matches!(snap.ei_status, Some(EiRuntimeStatus::NotInstalled)) {
-            if ui.button("Install GW2EICLI") {
+            if ui.button("Install Elite Insights") {
                 send_command(EngineCommand::InstallOrUpdateEi);
             }
             need_same_line = true;
@@ -255,14 +322,17 @@ fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
         }
 
         if need_same_line {
-            ui.same_line();
+            ui.same_line_with_spacing(0.0, 6.0);
         }
         if ui.button("Check for Updates") {
             send_command(EngineCommand::CheckEiUpdates);
         }
-        ui.same_line();
-        if ui.button("Re-check") {
+        ui.same_line_with_spacing(0.0, 6.0);
+        if ui.button("Verify") {
             send_command(EngineCommand::ProbeEiHealth);
+        }
+        if ui.is_item_hovered() {
+            ui.tooltip_text("Re-test Elite Insights and .NET 10 runtime");
         }
     }
 
@@ -274,181 +344,379 @@ fn render_ei_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
         ui.text_wrapped(install_hint);
         if ui.button("Open .NET Download") {
             match open_in_shell(DOTNET_DOWNLOAD_URL) {
-                Ok(()) => draft.shell_error = None,
-                Err(err) => draft.shell_error = Some(err.to_string()),
+                Ok(()) => state.shell_error = None,
+                Err(err) => state.shell_error = Some(err.to_string()),
             }
         }
-        ui.same_line();
+        ui.same_line_with_spacing(0.0, 6.0);
         if ui.button("Copy Link") {
             ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
-            draft.copied_until = Some(Instant::now() + Duration::from_secs(2));
+            state.copied_until = Some(Instant::now() + Duration::from_secs(2));
         }
-        if draft
+        if state
             .copied_until
             .is_some_and(|until| Instant::now() < until)
         {
-            ui.same_line();
-            ui.text_colored([0.45, 0.90, 0.55, 1.0], "Copied!");
+            ui.same_line_with_spacing(0.0, 6.0);
+            ui.text_colored(COLOR_KILL, "Copied!");
         }
-        if let Some(err) = &draft.shell_error {
-            ui.text_colored([1.0, 0.45, 0.45, 1.0], err);
+        if let Some(err) = &state.shell_error {
+            ui.text_colored(COLOR_WIPE, err);
         }
     }
 }
 
-fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig) {
-    ui.text("Auto-Parse & Generation (saves immediately)");
-    ui.text_disabled("Indexing is always on so every pull appears in MistLog.");
+fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsInputState) {
+    section_header(ui, "AUTOMATIC PARSING");
+    ui.text_disabled(
+        "All pulls appear in your log list instantly. Parsing adds full DPS, boon, and mechanic breakdowns.",
+    );
 
     let mut next = cfg.clone();
-    let mut changed = false;
-
-    changed |= ui.checkbox(
-        "Auto-parse when clicking an unparsed log",
-        &mut next.parse_on_select,
-    );
-    changed |= ui.checkbox(
-        "Auto-parse new logs (fast summary)",
+    let mut changed = ui.checkbox(
+        "Parse new pulls automatically after each fight",
         &mut next.auto_parse_new_logs,
     );
-    changed |= ui.checkbox(
-        "Background-parse unparsed logs when idle",
-        &mut next.auto_parse_backlog,
-    );
-    changed |= ui.checkbox("Auto-generate offline HTML", &mut next.auto_generate_html);
-    changed |= ui.checkbox(
-        "Open link automatically after generating or uploading",
-        &mut next.open_after_generate,
-    );
 
-    ui.text_disabled("Auto-parse categories:");
+    ui.indent_by(20.0);
+    ui.text_colored(COLOR_TEXT_MUTED, "Categories:");
+    ui.same_line_with_spacing(0.0, 8.0);
+
     let cats = &mut next.auto_parse_categories;
     let mut raids_and_strikes = cats.raids || cats.strikes;
-    if ui.checkbox("Raids", &mut raids_and_strikes) {
+    if ui.checkbox("Raids & Strikes", &mut raids_and_strikes) {
         cats.raids = raids_and_strikes;
         cats.strikes = raids_and_strikes;
         changed = true;
     }
-    ui.same_line();
+    ui.same_line_with_spacing(0.0, 8.0);
     changed |= ui.checkbox("Fractals", &mut cats.fractals);
-    ui.same_line();
+    ui.same_line_with_spacing(0.0, 8.0);
     changed |= ui.checkbox("Convergences", &mut cats.convergences);
-
+    ui.same_line_with_spacing(0.0, 8.0);
     changed |= ui.checkbox("Golems", &mut cats.golems);
-    ui.same_line();
+    ui.same_line_with_spacing(0.0, 8.0);
     changed |= ui.checkbox("WvW", &mut cats.wvw);
-    ui.same_line();
+    ui.same_line_with_spacing(0.0, 8.0);
     changed |= ui.checkbox("Other", &mut cats.other);
 
+    ui.text_colored(COLOR_TEXT_MUTED, "Skip logs larger than:");
+    ui.same_line_with_spacing(0.0, 8.0);
+    if auto_save_int(
+        ui,
+        "##max_auto_parse_mb",
+        105.0,
+        &mut state.max_auto_parse_mb,
+        5,
+        25,
+        0,
+    ) {
+        next.max_auto_parse_mb = i32_to_u64(state.max_auto_parse_mb);
+        changed = true;
+    }
+    ui.same_line_with_spacing(0.0, 6.0);
+    ui.text("MB");
+    help_marker(ui, "Set to 0 for no limit");
+    ui.unindent_by(20.0);
+
+    changed |= ui.checkbox(
+        "Parse older logs automatically when clicked",
+        &mut next.parse_on_select,
+    );
+
+    changed |= ui.checkbox(
+        "Parse unparsed backlog while idle",
+        &mut next.auto_parse_backlog,
+    );
+    ui.same_line_with_spacing(0.0, 16.0);
+    ui.text_colored(COLOR_TEXT_MUTED, "Max per scan:");
+    ui.same_line_with_spacing(0.0, 6.0);
+    if auto_save_int(
+        ui,
+        "##max_backlog_count",
+        105.0,
+        &mut state.max_backlog_parse_count,
+        25,
+        50,
+        0,
+    ) {
+        next.max_backlog_parse_count = i32_to_usize(state.max_backlog_parse_count);
+        changed = true;
+    }
+    help_marker(
+        ui,
+        "Maximum unparsed logs processed in the background per scan. Set to 0 for no limit.",
+    );
+
     if changed {
-        send_command(EngineCommand::ApplyConfig(next));
+        send_if_changed(cfg, next);
     }
 }
 
-fn render_display_section(ui: &Ui<'_>, cfg: &AppConfig) {
-    ui.text("Display (saves immediately)");
+fn render_display_and_html_section(ui: &Ui<'_>, cfg: &AppConfig) {
+    section_header(ui, "DISPLAY & HTML REPORTS");
 
     let mut next = cfg.clone();
-    if ui.checkbox("Show DPS background bars in table", &mut next.show_dps_bars) {
-        send_command(EngineCommand::ApplyConfig(next));
+    let mut changed = ui.checkbox(
+        "Show DPS bars behind numbers in squad tables",
+        &mut next.show_dps_bars,
+    );
+    changed |= ui.checkbox(
+        "Open HTML reports and uploads in browser automatically",
+        &mut next.open_after_generate,
+    );
+    changed |= ui.checkbox(
+        "Include Combat Replay map in local HTML reports",
+        &mut next.parse_combat_replay_html,
+    );
+    help_marker(
+        ui,
+        "Adds 2D arena replay; slower to generate and larger files",
+    );
+    changed |= ui.checkbox(
+        "Automatically generate a local HTML report for every new pull",
+        &mut next.auto_generate_html,
+    );
+
+    if changed {
+        send_if_changed(cfg, next);
     }
 }
 
-fn render_limits_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, draft: &mut OptionsDraft) {
-    ui.text("HTML & Cache Limits");
+fn render_storage_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
+    section_header(ui, "STORAGE & CACHE");
 
-    let mut immediate = snap.config.clone();
-    let mut imm_changed = false;
-    imm_changed |= ui.checkbox(
-        "Parse Combat Replay in local HTML",
-        &mut immediate.parse_combat_replay_html,
-    );
-    imm_changed |= ui.checkbox(
-        "Share external HTML scripts (smaller files)",
-        &mut immediate.html_external_scripts,
-    );
-    if imm_changed {
-        send_command(EngineCommand::ApplyConfig(immediate));
-    }
+    let Some(_table) = ui.begin_table_with_flags("##storage_table", 4, TableFlags::empty()) else {
+        return;
+    };
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Kind",
+        flags: TableColumnFlags::WIDTH_FIXED,
+        init_width_or_weight: 140.0,
+        ..TableColumnSetup::new("Kind")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Usage",
+        flags: TableColumnFlags::WIDTH_FIXED,
+        init_width_or_weight: 140.0,
+        ..TableColumnSetup::new("Usage")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Limit",
+        flags: TableColumnFlags::WIDTH_STRETCH,
+        init_width_or_weight: 1.0,
+        ..TableColumnSetup::new("Limit")
+    });
+    ui.table_setup_column_with(TableColumnSetup {
+        name: "Action",
+        flags: TableColumnFlags::WIDTH_FIXED,
+        init_width_or_weight: 100.0,
+        ..TableColumnSetup::new("Action")
+    });
 
-    let _width = ui.push_item_width(140.0);
-    if ui
-        .input_int(
-            "Max auto-parse MB (0 = unlimited)",
-            &mut draft.max_auto_parse_mb,
-        )
-        .build()
-    {
-        draft.max_auto_parse_mb = draft.max_auto_parse_mb.max(0);
-        draft.dirty = true;
+    // Summary Cache
+    ui.table_next_row();
+    ui.table_next_column();
+    ui.text_colored(COLOR_TEXT_MUTED, "Summary Cache");
+    ui.table_next_column();
+    ui.text(format!("{} reports", snap.report_cache_count));
+    ui.table_next_column();
+    ui.text_colored(COLOR_TEXT_MUTED, "Limit:");
+    ui.same_line_with_spacing(0.0, 6.0);
+    if auto_save_int(
+        ui,
+        "##cache_max_mb",
+        105.0,
+        &mut state.cache_max_mb,
+        50,
+        100,
+        0,
+    ) {
+        let mut next = snap.config.clone();
+        next.cache_max_mb = i32_to_u64(state.cache_max_mb);
+        send_if_changed(&snap.config, next);
     }
-    if ui
-        .input_int(
-            "Max backlog logs per scan (0 = unlimited)",
-            &mut draft.max_backlog_parse_count,
-        )
-        .build()
-    {
-        draft.max_backlog_parse_count = draft.max_backlog_parse_count.max(0);
-        draft.dirty = true;
-    }
-    if ui
-        .input_int("EI memory limit (MB)", &mut draft.ei_memory_limit_mb)
-        .build()
-    {
-        draft.ei_memory_limit_mb = draft.ei_memory_limit_mb.max(256);
-        draft.dirty = true;
-    }
-    if ui
-        .input_int("Report cache max entries", &mut draft.cache_max_entries)
-        .build()
-    {
-        draft.cache_max_entries = draft.cache_max_entries.max(0);
-        draft.dirty = true;
-    }
-    if ui
-        .input_int(
-            "Report cache max MB (0 = unlimited)",
-            &mut draft.cache_max_mb,
-        )
-        .build()
-    {
-        draft.cache_max_mb = draft.cache_max_mb.max(0);
-        draft.dirty = true;
-    }
-    if ui
-        .input_int(
-            "HTML cache max MB (0 = unlimited)",
-            &mut draft.html_cache_max_mb,
-        )
-        .build()
-    {
-        draft.html_cache_max_mb = draft.html_cache_max_mb.max(0);
-        draft.dirty = true;
-    }
-
-    if draft.dirty {
-        if ui.button("Apply Changes") {
-            let applied = draft.apply_into(&snap.config);
-            send_command(EngineCommand::ApplyConfig(applied));
-            draft.dirty = false;
-        }
-        ui.same_line();
-        if ui.button("Reset Draft") {
-            draft.sync_from(&snap.config, snap.config_revision);
-        }
-    }
-
-    let html_mb = snap.html_cache_bytes as f64 / (1024.0 * 1024.0);
-    ui.text_disabled(format!(
-        "Cached Reports: {} | Cached HTML: {} ({html_mb:.1} MB)",
-        snap.report_cache_count, snap.html_cache_count
-    ));
-    if ui.button("Clear Report Cache") {
+    ui.same_line_with_spacing(0.0, 6.0);
+    ui.text("MB");
+    help_marker(ui, "Set to 0 for no limit");
+    ui.table_next_column();
+    if ui.button("Clear Cache##clear_reports") {
         send_command(EngineCommand::ClearReportCache);
     }
-    ui.same_line();
-    if ui.button("Clear HTML Cache") {
+
+    // HTML Report Cache
+    let html_mb = snap.html_cache_bytes as f64 / (1024.0 * 1024.0);
+    ui.table_next_row();
+    ui.table_next_column();
+    ui.text_colored(COLOR_TEXT_MUTED, "HTML Report Cache");
+    ui.table_next_column();
+    ui.text(format!("{} files ({html_mb:.1} MB)", snap.html_cache_count));
+    ui.table_next_column();
+    ui.text_colored(COLOR_TEXT_MUTED, "Limit:");
+    ui.same_line_with_spacing(0.0, 6.0);
+    if auto_save_int(
+        ui,
+        "##html_cache_max_mb",
+        105.0,
+        &mut state.html_cache_max_mb,
+        50,
+        100,
+        0,
+    ) {
+        let mut next = snap.config.clone();
+        next.html_cache_max_mb = i32_to_u64(state.html_cache_max_mb);
+        send_if_changed(&snap.config, next);
+    }
+    ui.same_line_with_spacing(0.0, 6.0);
+    ui.text("MB");
+    help_marker(ui, "Set to 0 for no limit");
+    ui.table_next_column();
+    if ui.button("Clear Cache##clear_html") {
         send_command(EngineCommand::ClearHtmlCache);
+    }
+}
+
+fn render_advanced_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsInputState) {
+    ui.dummy([0.0, 3.0]);
+    if !ui.collapsing_header(
+        "Advanced (Custom Paths & Parser Memory)##advanced",
+        TreeNodeFlags::empty(),
+    ) {
+        return;
+    }
+
+    if let Some(_table) = ui.begin_table_with_flags("##advanced_table", 2, TableFlags::empty()) {
+        ui.table_setup_column_with(TableColumnSetup {
+            name: "Label",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 185.0,
+            ..TableColumnSetup::new("Label")
+        });
+        ui.table_setup_column_with(TableColumnSetup {
+            name: "Control",
+            flags: TableColumnFlags::WIDTH_STRETCH,
+            init_width_or_weight: 1.0,
+            ..TableColumnSetup::new("Control")
+        });
+
+        render_path_row(
+            ui,
+            "Custom Log Folder",
+            "##custom_logs_dir",
+            "Leave blank to auto-detect from ArcDPS",
+            "Clear##clear_logs_dir",
+            &mut state.custom_logs_dir,
+            cfg,
+            |next, val| next.custom_logs_dir = val,
+        );
+
+        render_path_row(
+            ui,
+            "Custom Parser (.exe)",
+            "##custom_ei_path",
+            "Leave blank to let MistLog manage Elite Insights",
+            "Clear##clear_ei_path",
+            &mut state.custom_ei_path,
+            cfg,
+            |next, val| next.custom_ei_path = val,
+        );
+
+        ui.table_next_row();
+        ui.table_next_column();
+        ui.text_colored(COLOR_TEXT_MUTED, "Parser Memory Limit");
+        ui.table_next_column();
+        if auto_save_int(
+            ui,
+            "##ei_memory_limit_mb",
+            120.0,
+            &mut state.ei_memory_limit_mb,
+            256,
+            512,
+            256,
+        ) {
+            let mut next = cfg.clone();
+            next.ei_memory_limit_mb = i32_to_u64(state.ei_memory_limit_mb).max(256);
+            send_if_changed(cfg, next);
+        }
+        ui.same_line_with_spacing(0.0, 6.0);
+        ui.text("MB");
+        help_marker(
+            ui,
+            "Maximum memory Elite Insights may use while parsing a log (minimum 256 MB)",
+        );
+
+        ui.table_next_row();
+        ui.table_next_column();
+        ui.text_colored(COLOR_TEXT_MUTED, "Summary Cache Max Entries");
+        ui.table_next_column();
+        if auto_save_int(
+            ui,
+            "##cache_max_entries",
+            120.0,
+            &mut state.cache_max_entries,
+            50,
+            100,
+            0,
+        ) {
+            let mut next = cfg.clone();
+            next.cache_max_entries = i32_to_usize(state.cache_max_entries);
+            send_if_changed(cfg, next);
+        }
+        help_marker(
+            ui,
+            "Maximum parsed summaries kept in SQLite. Set to 0 for no limit.",
+        );
+    }
+
+    let mut next = cfg.clone();
+    if ui.checkbox(
+        "Share JS/CSS assets across local HTML reports",
+        &mut next.html_external_scripts,
+    ) {
+        send_if_changed(cfg, next);
+    }
+    help_marker(
+        ui,
+        "Writes shared scripts once to keep individual HTML files much smaller",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_path_row(
+    ui: &Ui<'_>,
+    label: &str,
+    input_id: &str,
+    hint: &str,
+    clear_id: &str,
+    buffer: &mut String,
+    cfg: &AppConfig,
+    assign: impl FnOnce(&mut AppConfig, Option<PathBuf>),
+) {
+    ui.table_next_row();
+    ui.table_next_column();
+    ui.text_colored(COLOR_TEXT_MUTED, label);
+
+    ui.table_next_column();
+    let input_w = (ui.content_region_avail()[0] - 64.0).clamp(180.0, 380.0);
+    let _w = ui.push_item_width(input_w);
+    let _ = ui.input_text(input_id, buffer).hint(hint).build();
+    let committed = ui.is_item_deactivated_after_edit();
+    ui.same_line_with_spacing(0.0, 6.0);
+    let clear_clicked = if buffer.trim().is_empty() {
+        disabled_button_with_tooltip(ui, "Clear", "Already using automatic default");
+        false
+    } else {
+        ui.button(clear_id)
+    };
+
+    if clear_clicked {
+        buffer.clear();
+        let mut next = cfg.clone();
+        assign(&mut next, None);
+        send_if_changed(cfg, next);
+    } else if committed {
+        let mut next = cfg.clone();
+        assign(&mut next, opt_path(buffer));
+        send_if_changed(cfg, next);
     }
 }

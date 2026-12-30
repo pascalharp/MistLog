@@ -17,6 +17,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub const WINDOW_MAIN_TITLE: &str = "MistLog";
 pub const WINDOW_SUMMARY_TITLE: &str = "MistLog - Encounter Summary";
+pub const WINDOW_SETTINGS_TITLE: &str = "MistLog - Settings";
 
 const WM_KEYDOWN: u32 = 0x0100;
 const VK_ESCAPE: usize = 0x1B;
@@ -27,6 +28,7 @@ const MAX_BATCH_CHUNK_SIZE: usize = 25;
 static MAIN_OPEN: AtomicBool = AtomicBool::new(false);
 static SUMMARY_UNDOCKED: AtomicBool = AtomicBool::new(false);
 static UNDOCKED_OPEN: AtomicBool = AtomicBool::new(false);
+static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static RUNTIME: Mutex<Option<AddonRuntime>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +178,7 @@ impl Drop for AddonRuntime {
         }
         MAIN_OPEN.store(false, Ordering::Release);
         UNDOCKED_OPEN.store(false, Ordering::Release);
+        SETTINGS_OPEN.store(false, Ordering::Release);
         self.cancel.cancel();
         if let Some(rt) = self.tokio_rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
@@ -2156,6 +2159,18 @@ pub fn dock_summary() {
     MAIN_OPEN.store(true, Ordering::Release);
 }
 
+pub fn is_settings_open() -> bool {
+    SETTINGS_OPEN.load(Ordering::Acquire)
+}
+
+pub fn set_settings_open(open: bool) {
+    SETTINGS_OPEN.store(open, Ordering::Release);
+}
+
+pub fn toggle_settings() {
+    let _ = SETTINGS_OPEN.fetch_xor(true, Ordering::AcqRel);
+}
+
 /// Closes open `MistLog` windows on Escape without aliasing `AtomicBool` as `&mut bool`.
 pub extern "C-unwind" fn on_wnd_proc(
     _h_wnd: HWND,
@@ -2165,7 +2180,9 @@ pub extern "C-unwind" fn on_wnd_proc(
 ) -> u32 {
     if u_msg == WM_KEYDOWN
         && w_param.0 == VK_ESCAPE
-        && (UNDOCKED_OPEN.swap(false, Ordering::AcqRel) || MAIN_OPEN.swap(false, Ordering::AcqRel))
+        && (SETTINGS_OPEN.swap(false, Ordering::AcqRel)
+            || UNDOCKED_OPEN.swap(false, Ordering::AcqRel)
+            || MAIN_OPEN.swap(false, Ordering::AcqRel))
     {
         return 0;
     }

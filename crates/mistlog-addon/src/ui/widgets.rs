@@ -592,3 +592,96 @@ pub fn disclosure_toggle(ui: &Ui<'_>, id: &str, label: &str, open: &mut bool) {
         label,
     );
 }
+
+/// Renders a square vector gear button matching `icon_button_arrow_box` styling.
+pub fn icon_button_gear(ui: &Ui<'_>, id: &str, active_state: bool, tooltip: &str) -> bool {
+    let size = ui.frame_height();
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [size, size]);
+    let hovered = ui.is_item_hovered();
+    let pressed = ui.is_item_active();
+
+    let bg = if pressed || active_state {
+        [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.35]
+    } else if hovered {
+        COLOR_MUTED_BTN_HOVER
+    } else {
+        COLOR_MUTED_BTN
+    };
+    let border = if hovered || active_state {
+        COLOR_ACCENT
+    } else {
+        [0.32, 0.34, 0.38, 0.70]
+    };
+    let fg = if hovered || pressed || active_state {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.82, 0.84, 0.88, 1.0]
+    };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + size, pos[1] + size], border)
+        .rounding(3.0)
+        .build();
+
+    let cx = pos[0] + size * 0.5;
+    let cy = pos[1] + size * 0.5;
+    let outer_r = size * 0.31;
+    let inner_tooth_r = size * 0.21;
+    let ring_r = size * 0.20;
+    let bore_r = size * 0.095;
+    let teeth = 8u8;
+
+    for i in 0..teeth {
+        let angle = (f32::from(i) / f32::from(teeth)) * TAU;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let p0 = [cx + cos_a * inner_tooth_r, cy + sin_a * inner_tooth_r];
+        let p1 = [cx + cos_a * outer_r, cy + sin_a * outer_r];
+        draw.add_line(p0, p1, fg).thickness(2.2).build();
+    }
+    draw.add_circle([cx, cy], ring_r, fg)
+        .num_segments(16)
+        .thickness(2.0)
+        .build();
+    draw.add_circle([cx, cy], bore_r, bg)
+        .num_segments(12)
+        .filled(true)
+        .build();
+
+    if hovered {
+        ui.tooltip_text(tooltip);
+    }
+    clicked
+}
+
+/// Renders an inline muted `(?)` help indicator with hover tooltip.
+pub fn help_marker(ui: &Ui<'_>, tooltip: &str) {
+    ui.same_line_with_spacing(0.0, 6.0);
+    ui.text_disabled("(?)");
+    if ui.is_item_hovered() {
+        ui.tooltip_text(tooltip);
+    }
+}
+
+/// Draws a filled circular status indicator vertically centered on the current text line.
+pub fn status_dot(ui: &Ui<'_>, color: [f32; 4]) {
+    let line_h = ui.text_line_height();
+    let origin = ui.cursor_screen_pos();
+    ui.dummy([10.0, line_h]);
+    let center = [origin[0] + 4.5, origin[1] + line_h * 0.5];
+    ui.get_window_draw_list()
+        .add_circle(center, 3.8, color)
+        .num_segments(16)
+        .filled(true)
+        .build();
+}
+
+/// Renders an accented section header with subtle top spacing.
+pub fn section_header(ui: &Ui<'_>, title: &str) {
+    ui.dummy([0.0, 3.0]);
+    ui.text_colored(COLOR_ACCENT_HOVER, title);
+}

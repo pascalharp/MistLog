@@ -56,6 +56,8 @@ mod addon {
 
         runtime.push_revert(register_wnd_proc(state::on_wnd_proc).into_inner());
 
+        nexus::localization::set_translation(KEYBIND_TOGGLE_ID, "en", "Toggle MistLog");
+
         runtime.push_revert(
             register_keybind_with_string(
                 KEYBIND_TOGGLE_ID,
@@ -95,6 +97,9 @@ mod addon {
                         } else {
                             state::undock_summary();
                         }
+                    }
+                    if MenuItem::new("Settings").build(ui) {
+                        state::toggle_settings();
                     }
                 }),
             )
