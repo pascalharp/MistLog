@@ -25,7 +25,7 @@ pub use archive::{
 };
 pub use config::{AppConfig, AutoParseCategories};
 pub use ei_manager::{EiManager, EiReleaseInfo, EiRuntimeStatus};
-pub use ei_runner::EiRunner;
+pub use ei_runner::{BatchItemOutput, BatchJsonFile, EiRunner};
 pub use error::{MistLogError, Result};
 pub use evtc_header::{
     EncounterCategory, EvtcHeader, lookup_encounter, read_evtc_header, resolve_encounter_display,

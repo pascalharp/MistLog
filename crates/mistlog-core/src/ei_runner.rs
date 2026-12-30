@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::fs;
-use tokio::sync::Semaphore;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::ei_manager::build_invocation_command;
@@ -133,6 +134,32 @@ struct RunArtifacts {
     status: String,
 }
 
+#[derive(Debug)]
+struct BatchTempDirGuard(PathBuf);
+
+impl Drop for BatchTempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Generated JSON report emitted by [`EiRunner::parse_batch_to_raw_json`].
+/// Dropping the last clone (and finishing the batch runner) removes the temporary work directory.
+#[derive(Debug, Clone)]
+pub struct BatchJsonFile {
+    pub json_path: PathBuf,
+    pub elapsed_ms: u64,
+    pub status: String,
+    _temp_guard: Arc<BatchTempDirGuard>,
+}
+
+/// Streaming per-log outcome emitted by [`EiRunner::parse_batch_to_raw_json`].
+#[derive(Debug)]
+pub struct BatchItemOutput {
+    pub log_index: usize,
+    pub result: Result<BatchJsonFile>,
+}
+
 impl EiRunner {
     pub fn new(executable: PathBuf, work_root: PathBuf, memory_limit_mb: u64) -> Self {
         Self {
@@ -251,10 +278,11 @@ impl EiRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd.spawn()?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let child = spawn_command_with_deadline(cmd, deadline, timeout.as_secs(), &cancel).await?;
         let output = tokio::select! {
             () = cancel.cancelled() => return Err(MistLogError::Cancelled),
-            () = tokio::time::sleep(timeout) => {
+            () = tokio::time::sleep_until(deadline) => {
                 return Err(MistLogError::EiProcessFailed {
                     exit_code: None,
                     reason: "Timeout".to_owned(),
@@ -313,6 +341,252 @@ impl EiRunner {
             status,
         })
     }
+
+    /// Parses multiple logs inside a single `GW2EICLI` process, streaming each `"Processed - "`
+    /// outcome over `item_tx` as soon as it finishes.
+    ///
+    /// Running a batch in one process amortizes `.NET` cold start and drastically reduces
+    /// `CreateProcessW` spawns inside live Wine/Proton sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Cancelled`] if cancelled, [`MistLogError::IoPath`] on temp file
+    /// errors, or [`MistLogError::EiProcessFailed`] on spawn failure or inactivity timeout.
+    pub async fn parse_batch_to_raw_json(
+        &self,
+        log_paths: &[PathBuf],
+        item_tx: mpsc::UnboundedSender<BatchItemOutput>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        if log_paths.is_empty() {
+            return Ok(());
+        }
+
+        let _permit = tokio::select! {
+            () = cancel.cancelled() => return Err(MistLogError::Cancelled),
+            res = self.semaphore.acquire() => {
+                res.map_err(|_| MistLogError::Cancelled)?
+            }
+        };
+
+        let temp_dir = self.create_temp_dir().await?;
+        let temp_guard = Arc::new(BatchTempDirGuard(temp_dir.clone()));
+        let conf_path = temp_dir.join("fast_json.conf");
+        let conf_text = render_conf(&EiConfMode::FastJson {
+            out_dir: temp_dir.clone(),
+            memory_limit_mb: self.memory_limit_mb,
+        });
+        fs::write(&conf_path, conf_text)
+            .await
+            .map_err(|err| MistLogError::io_path(&conf_path, err))?;
+
+        let mut cmd = build_invocation_command(&self.executable);
+        cmd.arg("-c").arg(&conf_path);
+        for path in log_paths {
+            cmd.arg(path);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let spawn_deadline = tokio::time::Instant::now() + self.fast_json_timeout;
+        let mut child = spawn_command_with_deadline(
+            cmd,
+            spawn_deadline,
+            self.fast_json_timeout.as_secs(),
+            &cancel,
+        )
+        .await?;
+
+        let stdout = child.stdout.take();
+        let stderr_task = child.stderr.take().map(|mut err_pipe| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = err_pipe.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
+        let mut emitted = vec![false; log_paths.len()];
+        let stream_err = if let Some(out_pipe) = stdout {
+            stream_batch_stdout(
+                out_pipe,
+                log_paths,
+                &temp_dir,
+                &temp_guard,
+                self.fast_json_timeout,
+                &mut emitted,
+                &item_tx,
+                &cancel,
+            )
+            .await
+        } else {
+            None
+        };
+
+        if let Some(err) = stream_err {
+            drop(child);
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err(err);
+        }
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let status = tokio::select! {
+            () = cancel.cancelled() => return Err(MistLogError::Cancelled),
+            () = tokio::time::sleep_until(wait_deadline) => {
+                return Err(MistLogError::EiProcessFailed {
+                    exit_code: None,
+                    reason: "Timeout".to_owned(),
+                    stderr: "GW2EICLI batch did not exit after closing stdout".to_owned(),
+                });
+            }
+            res = child.wait() => res?,
+        };
+
+        let stderr_text = match stderr_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        if !status.success() && emitted.iter().all(|&done| !done) {
+            return Err(MistLogError::EiProcessFailed {
+                exit_code: status.code(),
+                reason: "NonZeroExit".to_owned(),
+                stderr: stderr_text.trim().to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_batch_stdout(
+    out_pipe: tokio::process::ChildStdout,
+    log_paths: &[PathBuf],
+    temp_dir: &Path,
+    temp_guard: &Arc<BatchTempDirGuard>,
+    inactivity_timeout: Duration,
+    emitted: &mut [bool],
+    item_tx: &mpsc::UnboundedSender<BatchItemOutput>,
+    cancel: &CancellationToken,
+) -> Option<MistLogError> {
+    let mut lines = BufReader::new(out_pipe).lines();
+    let mut deadline = tokio::time::Instant::now() + inactivity_timeout;
+    loop {
+        let next_line = tokio::select! {
+            () = cancel.cancelled() => return Some(MistLogError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => {
+                return Some(MistLogError::EiProcessFailed {
+                    exit_code: None,
+                    reason: "Timeout".to_owned(),
+                    stderr: format!(
+                        "GW2EICLI batch timed out after {}s without progress",
+                        inactivity_timeout.as_secs()
+                    ),
+                });
+            }
+            res = lines.next_line() => res,
+        };
+
+        let line = match next_line {
+            Ok(Some(line)) => line,
+            Ok(None) => return None,
+            Err(err) => return Some(MistLogError::Io(err)),
+        };
+
+        let Some(processed) = parse_processed_line(&line) else {
+            continue;
+        };
+        deadline = tokio::time::Instant::now() + inactivity_timeout;
+
+        let Some(log_index) = match_batch_log_index(log_paths, emitted, &processed) else {
+            continue;
+        };
+        if let Some(flag) = emitted.get_mut(log_index) {
+            *flag = true;
+        }
+
+        let item_res = if processed.parsed {
+            match pick_generated_file(&processed.generated_files, "json").await {
+                Some(json_path) => Ok(BatchJsonFile {
+                    json_path,
+                    elapsed_ms: processed.elapsed,
+                    status: processed.status,
+                    _temp_guard: Arc::clone(temp_guard),
+                }),
+                None => Err(MistLogError::EiOutputMissing(temp_dir.to_path_buf())),
+            }
+        } else {
+            Err(MistLogError::EiProcessFailed {
+                exit_code: None,
+                reason: processed.reason,
+                stderr: processed.status,
+            })
+        };
+
+        let _ = item_tx.send(BatchItemOutput {
+            log_index,
+            result: item_res,
+        });
+    }
+}
+
+async fn spawn_command_with_deadline(
+    mut cmd: tokio::process::Command,
+    deadline: tokio::time::Instant,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<tokio::process::Child> {
+    let rt_handle = tokio::runtime::Handle::current();
+    let spawn_task = tokio::task::spawn_blocking(move || {
+        let _guard = rt_handle.enter();
+        cmd.spawn()
+    });
+
+    tokio::select! {
+        () = cancel.cancelled() => Err(MistLogError::Cancelled),
+        () = tokio::time::sleep_until(deadline) => Err(MistLogError::EiProcessFailed {
+            exit_code: None,
+            reason: "Timeout".to_owned(),
+            stderr: format!("GW2EICLI process spawn timed out after {timeout_secs}s"),
+        }),
+        res = spawn_task => match res {
+            Ok(Ok(child)) => Ok(child),
+            Ok(Err(err)) => Err(MistLogError::Io(err)),
+            Err(err) => Err(MistLogError::TaskJoin(err.to_string())),
+        },
+    }
+}
+
+fn file_name_from_any_path(raw: &str) -> &str {
+    raw.rsplit(['/', '\\']).next().unwrap_or(raw)
+}
+
+fn match_batch_log_index(
+    log_paths: &[PathBuf],
+    emitted: &[bool],
+    processed: &ConsoleResultObject,
+) -> Option<usize> {
+    let reported_name = file_name_from_any_path(processed.file_name.trim());
+    if !reported_name.is_empty() {
+        for (idx, path) in log_paths.iter().enumerate() {
+            if emitted.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(reported_name))
+            {
+                return Some(idx);
+            }
+        }
+    }
+    emitted.iter().position(|&done| !done)
 }
 
 impl LogParser for EiRunner {
@@ -713,6 +987,121 @@ printf 'Processed - {"fileName":"sample.zevtc","parsed":true,"reason":"NotApplic
             err,
             MistLogError::EiProcessFailed { ref reason, .. } if reason == "Timeout"
         ));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_batch_streams_multiple_logs_and_cleans_work_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let log_a = dir.path().join("a.zevtc");
+        let log_b = dir.path().join("b.zevtc");
+        let log_c = dir.path().join("c.zevtc");
+        fs::write(&log_a, b"a").unwrap();
+        fs::write(&log_b, b"b").unwrap();
+        fs::write(&log_c, b"c").unwrap();
+
+        let fake_cli = dir.path().join("batch-ei.sh");
+        fs::write(
+            &fake_cli,
+            r#"#!/bin/sh
+CONF="$2"
+OUT="$(grep '^OutLocation=' "$CONF" | cut -d= -f2-)"
+printf '{"ok":"a"}' > "$OUT/a.json"
+printf 'Processed - {"fileName":"a.zevtc","parsed":true,"reason":"NotApplicable","status":"OK","generatedFiles":["%s/a.json"],"elapsed":10}\n' "$OUT"
+printf 'Processed - {"fileName":"b.zevtc","parsed":false,"reason":"FileContent","status":"Too short","generatedFiles":[],"elapsed":5}\n'
+printf '{"ok":"c"}' > "$OUT/c.json"
+printf 'Processed - {"fileName":"c.zevtc","parsed":true,"reason":"NotApplicable","status":"OK","generatedFiles":["%s/c.json"],"elapsed":15}\n' "$OUT"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = EiRunner::new(fake_cli, work_dir.clone(), 2048);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let paths = vec![log_a, log_b, log_c];
+        runner
+            .parse_batch_to_raw_json(&paths, tx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            received.push(item);
+        }
+        assert_eq!(received.len(), 3);
+
+        let a_file = received[0].result.as_ref().unwrap();
+        assert_eq!(received[0].log_index, 0);
+        assert_eq!(
+            fs::read_to_string(&a_file.json_path).unwrap(),
+            "{\"ok\":\"a\"}"
+        );
+
+        assert_eq!(received[1].log_index, 1);
+        assert!(matches!(
+            received[1].result,
+            Err(MistLogError::EiProcessFailed { ref reason, .. }) if reason == "FileContent"
+        ));
+
+        let c_file = received[2].result.as_ref().unwrap();
+        assert_eq!(received[2].log_index, 2);
+        assert_eq!(
+            fs::read_to_string(&c_file.json_path).unwrap(),
+            "{\"ok\":\"c\"}"
+        );
+
+        // Temp dir is cleaned only once every BatchJsonFile handle is dropped.
+        drop(received);
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_batch_respects_cancellation_mid_stream_and_cleans_work_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let work_dir = dir.path().join("work");
+        let log_a = dir.path().join("a.zevtc");
+        let log_b = dir.path().join("b.zevtc");
+        fs::write(&log_a, b"a").unwrap();
+        fs::write(&log_b, b"b").unwrap();
+
+        let fake_cli = dir.path().join("batch-hang-ei.sh");
+        fs::write(
+            &fake_cli,
+            r#"#!/bin/sh
+CONF="$2"
+OUT="$(grep '^OutLocation=' "$CONF" | cut -d= -f2-)"
+printf '{"ok":"a"}' > "$OUT/a.json"
+printf 'Processed - {"fileName":"a.zevtc","parsed":true,"reason":"NotApplicable","status":"OK","generatedFiles":["%s/a.json"],"elapsed":10}\n' "$OUT"
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = EiRunner::new(fake_cli, work_dir.clone(), 2048);
+        let token = CancellationToken::new();
+        let cancel_clone = token.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<BatchItemOutput>();
+        tokio::spawn(async move {
+            if let Some(first) = rx.recv().await {
+                assert_eq!(first.log_index, 0);
+                drop(first);
+                cancel_clone.cancel();
+            }
+        });
+
+        let err = runner
+            .parse_batch_to_raw_json(&[log_a, log_b], tx, token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MistLogError::Cancelled));
         assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
     }
 }
