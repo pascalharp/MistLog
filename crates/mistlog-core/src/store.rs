@@ -2476,4 +2476,59 @@ mod tests {
         let cleared = store.get_entry(&logs_dir, &key).unwrap().unwrap();
         assert_eq!(cleared.parse_error, None);
     }
+
+    #[test]
+    fn cleanup_rejects_symlinks_pointing_outside_root() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("cbtlogs");
+        let outside_file = dir.path().join("outside.zevtc");
+        let link_path = logs_dir.join("VG/20261202-200000.zevtc");
+        write_zevtc(&outside_file, 15438, 128);
+        write_zevtc(&link_path, 15438, 128);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        store.rescan(&logs_dir).unwrap();
+        let entry = store.entries(Some(&logs_dir)).unwrap().remove(0);
+
+        fs::remove_file(&link_path).unwrap();
+        if let Err(err) = std::os::windows::fs::symlink_file(&outside_file, &link_path) {
+            if err.raw_os_error() == Some(1314) {
+                // ERROR_PRIVILEGE_NOT_HELD on unprivileged Windows without Developer Mode.
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        let canonical_root = fs::canonicalize(&logs_dir).unwrap();
+        assert!(validate_cleanup_target(&canonical_root, &link_path).is_err());
+
+        let plan = store
+            .build_cleanup_plan(&logs_dir, &ArchiveFilter::default(), 0)
+            .unwrap();
+        assert_eq!(plan.targets, []);
+        assert_eq!(plan.skipped_outside_root_count, 1);
+
+        let forged = CleanupPlan {
+            logs_root: canonical_root,
+            targets: vec![CleanupTarget {
+                key: entry.key,
+                path: link_path.clone(),
+                size_bytes: entry.size_bytes,
+                boss_name: entry.boss_name,
+            }],
+            total_bytes: entry.size_bytes,
+            skipped_pinned_count: 0,
+            skipped_outside_root_count: 0,
+        };
+        let report = store.execute_cleanup(&forged).unwrap();
+        assert_eq!(report.deleted_count, 0);
+        assert_eq!(report.failed.len(), 1);
+        assert!(fs::symlink_metadata(&link_path).is_ok());
+        assert!(outside_file.exists());
+    }
 }
