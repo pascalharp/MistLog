@@ -49,6 +49,12 @@ pub enum MistLogError {
     #[error("Cache serialization error: {0}")]
     CacheCodec(String),
 
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("database worker stopped")]
+    StoreClosed,
+
     #[error("Background task failed: {0}")]
     TaskJoin(String),
 

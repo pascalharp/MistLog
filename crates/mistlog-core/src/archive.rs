@@ -32,6 +32,7 @@ pub struct CachedOutcome {
 pub struct ArchiveEntry {
     pub key: CacheKey,
     pub path: PathBuf,
+    pub rel_path: String,
     pub boss_folder: Option<String>,
     pub timestamp: Option<LogTimestamp>,
     pub modified_unix_secs: u64,
@@ -44,6 +45,8 @@ pub struct ArchiveEntry {
     pub category: EncounterCategory,
     pub approx_duration_secs: Option<u32>,
     pub pinned: bool,
+    pub dps_report_url: Option<String>,
+    pub wingman_imported: bool,
     pub outcome: Option<CachedOutcome>,
 }
 
@@ -59,7 +62,7 @@ impl ArchiveEntry {
     }
 }
 
-fn compute_approx_duration_secs(
+pub(crate) fn compute_approx_duration_secs(
     modified_unix_secs: u64,
     start_unix_secs: Option<u32>,
 ) -> Option<u32> {
@@ -391,6 +394,7 @@ impl ArchiveIndex {
             let key = CacheKey::from_log_entry(&log);
             if let Some(mut prev) = existing.remove(&key) {
                 prev.path = log.path;
+                prev.rel_path = log.rel_path;
                 prev.boss_folder = log.boss_folder;
                 prev.timestamp = log.timestamp;
                 prev.modified_unix_secs = log.modified_unix_secs;
@@ -429,6 +433,7 @@ impl ArchiveIndex {
             next_entries.push(ArchiveEntry {
                 key,
                 path: log.path,
+                rel_path: log.rel_path,
                 boss_folder: log.boss_folder,
                 timestamp: log.timestamp,
                 modified_unix_secs: log.modified_unix_secs,
@@ -441,6 +446,8 @@ impl ArchiveIndex {
                 category,
                 approx_duration_secs,
                 pinned: false,
+                dps_report_url: None,
+                wingman_imported: false,
                 outcome: None,
             });
             stats.indexed_new = stats.indexed_new.saturating_add(1);
@@ -517,6 +524,7 @@ impl ArchiveIndex {
         let new_entry = ArchiveEntry {
             key,
             path: log.path,
+            rel_path: log.rel_path,
             boss_folder: log.boss_folder,
             timestamp: log.timestamp,
             modified_unix_secs: log.modified_unix_secs,
@@ -529,6 +537,8 @@ impl ArchiveIndex {
             category,
             approx_duration_secs,
             pinned: preserved_pin,
+            dps_report_url: None,
+            wingman_imported: false,
             outcome: None,
         };
 
@@ -821,7 +831,7 @@ impl ArchiveIndex {
     }
 }
 
-fn validate_cleanup_target(
+pub(crate) fn validate_cleanup_target(
     canonical_root: &Path,
     candidate: &Path,
 ) -> std::result::Result<PathBuf, String> {
@@ -850,7 +860,7 @@ fn validate_cleanup_target(
     Ok(canonical_target)
 }
 
-fn sort_entries_newest_first(entries: &mut [ArchiveEntry]) {
+pub(crate) fn sort_entries_newest_first(entries: &mut [ArchiveEntry]) {
     entries.sort_by(|a, b| {
         b.timestamp
             .cmp(&a.timestamp)
@@ -1132,6 +1142,7 @@ mod tests {
         index.entries.push(ArchiveEntry {
             key: key.clone(),
             path: outside_file.clone(),
+            rel_path: "secret.zevtc".to_owned(),
             boss_folder: None,
             timestamp: None,
             modified_unix_secs: 100,
@@ -1144,6 +1155,8 @@ mod tests {
             category: EncounterCategory::Raid,
             approx_duration_secs: None,
             pinned: false,
+            dps_report_url: None,
+            wingman_imported: false,
             outcome: None,
         });
 
@@ -1187,6 +1200,7 @@ mod tests {
         index.entries.push(ArchiveEntry {
             key: CacheKey::from_parts("link", 128, 100),
             path: link_path.clone(),
+            rel_path: "link.zevtc".to_owned(),
             boss_folder: None,
             timestamp: None,
             modified_unix_secs: 100,
@@ -1199,6 +1213,8 @@ mod tests {
             category: EncounterCategory::Other,
             approx_duration_secs: None,
             pinned: false,
+            dps_report_url: None,
+            wingman_imported: false,
             outcome: None,
         });
 
@@ -1217,6 +1233,7 @@ mod tests {
         let entry = ArchiveEntry {
             key: CacheKey::from_parts("filter", 2048, now - 10 * SECONDS_PER_DAY),
             path: PathBuf::from("cbtlogs/Cerus_Folder/20261201-200000.zevtc"),
+            rel_path: "Cerus_Folder/20261201-200000.zevtc".to_owned(),
             boss_folder: Some("TempleOfFebe".to_owned()),
             timestamp: None,
             modified_unix_secs: now - 10 * SECONDS_PER_DAY,
@@ -1229,6 +1246,8 @@ mod tests {
             category: EncounterCategory::Strike,
             approx_duration_secs: None,
             pinned: true,
+            dps_report_url: None,
+            wingman_imported: false,
             outcome: None,
         };
 
@@ -1388,6 +1407,7 @@ mod tests {
         let mut entry = ArchiveEntry {
             key: CacheKey::from_parts("dur", 128, 1_179),
             path: PathBuf::from("cbtlogs/HT/20261202-230138.zevtc"),
+            rel_path: "HT/20261202-230138.zevtc".to_owned(),
             boss_folder: None,
             timestamp: None,
             modified_unix_secs: 1_179,
@@ -1400,6 +1420,8 @@ mod tests {
             category: EncounterCategory::Strike,
             approx_duration_secs: Some(179),
             pinned: false,
+            dps_report_url: None,
+            wingman_imported: false,
             outcome: None,
         };
         assert_eq!(entry.display_duration_ms(), Some((179_000, false)));

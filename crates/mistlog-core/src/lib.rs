@@ -10,11 +10,13 @@ pub(crate) mod ei_schema;
 pub(crate) mod error;
 pub(crate) mod evtc_header;
 pub(crate) mod html_cache;
+pub(crate) mod key;
 pub(crate) mod log_index;
 pub(crate) mod model;
 pub(crate) mod normalize;
 pub(crate) mod parser;
 pub(crate) mod shell;
+pub(crate) mod store;
 pub(crate) mod triage;
 pub(crate) mod watcher;
 
@@ -23,7 +25,7 @@ pub use archive::{
     ARCHIVE_SCHEMA_VERSION, ArchiveEntry, ArchiveFilter, ArchiveIndex, CachedOutcome,
     CleanupFailure, CleanupPlan, CleanupReport, CleanupTarget, OutcomeFilter, RescanStats,
 };
-pub use cache::{CacheIndexEntry, CacheKey, ReportCache};
+pub use cache::{CacheIndexEntry, ReportCache};
 pub use config::{AppConfig, AutoParseCategories};
 pub use ei_manager::{EiManager, EiReleaseInfo, EiRuntimeStatus};
 pub use ei_runner::EiRunner;
@@ -32,7 +34,8 @@ pub use evtc_header::{
     EncounterCategory, EvtcHeader, lookup_encounter, read_evtc_header, resolve_encounter_display,
 };
 pub use html_cache::HtmlCache;
-pub use log_index::{LogEntry, LogFormat, LogTimestamp, scan_logs_dir};
+pub use key::CacheKey;
+pub use log_index::{LogEntry, LogFormat, LogTimestamp, resolve_rel_path, scan_logs_dir};
 pub use model::{
     CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, DownEvent, EncounterMeta,
     EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
@@ -41,6 +44,7 @@ pub use model::{
 pub use normalize::{parse_and_normalize_file, parse_log_to_compact};
 pub use parser::{LogParser, RawJsonOutput};
 pub use shell::open_in_shell;
+pub use store::{MistLogStore, StoreHandle, StoreLimits, StoreSnapshot, StoreStats, StoreWorker};
 pub use triage::{
     CorrelatedMechanic, DEFAULT_MECHANIC_WINDOW_MS, DEFAULT_WIPE_TRIAGE_INCIDENTS,
     PhaseMechanicRow, PhaseSubgroupBoons, PlayerMechanicCount, SubgroupBoonSummary, TriageIncident,

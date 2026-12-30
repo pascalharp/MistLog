@@ -1,101 +1,18 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::{MistLogError, Result};
+pub use crate::key::CacheKey;
 use crate::log_index::LogEntry;
 use crate::model::{CACHE_SCHEMA_VERSION, CompactReport, EncounterMode};
 
 const INDEX_FILE_NAME: &str = "index.json";
 const REPORTS_DIR_NAME: &str = "reports";
-const CACHE_KEY_HEX_LEN: usize = 64;
-
-/// Validated 64-character lowercase SHA-256 hex digest identifying a cached report.
-/// Validated 64-character lowercase SHA-256 hex digest identifying a cached report.
-///
-/// ```
-/// use mistlog_core::CacheKey;
-///
-/// let key = CacheKey::from_parts("boss/20261225-200000.zevtc", 1024, 1_700_000_000);
-/// assert_eq!(key.as_str().len(), 64);
-/// assert_eq!(key.as_str().parse::<CacheKey>().unwrap(), key);
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-#[serde(transparent)]
-pub struct CacheKey(String);
-
-impl CacheKey {
-    /// Computes a deterministic SHA-256 hex key from source path, file size, and mtime.
-    pub fn from_parts(source_id: &str, size_bytes: u64, modified_unix_secs: u64) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(source_id.as_bytes());
-        hasher.update([0]);
-        hasher.update(size_bytes.to_le_bytes());
-        hasher.update(modified_unix_secs.to_le_bytes());
-
-        let mut hex = String::with_capacity(CACHE_KEY_HEX_LEN);
-        for byte in hasher.finalize() {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        Self(hex)
-    }
-
-    pub fn from_log_entry(entry: &LogEntry) -> Self {
-        let source_id = entry.path.to_string_lossy();
-        Self::from_parts(&source_id, entry.size_bytes, entry.modified_unix_secs)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for CacheKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl FromStr for CacheKey {
-    type Err = MistLogError;
-
-    fn from_str(raw: &str) -> Result<Self> {
-        let valid = raw.len() == CACHE_KEY_HEX_LEN
-            && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !valid {
-            return Err(MistLogError::CacheCodec(format!(
-                "invalid cache key '{raw}': expected {CACHE_KEY_HEX_LEN} lowercase hex characters"
-            )));
-        }
-        Ok(Self(raw.to_owned()))
-    }
-}
-
-impl TryFrom<String> for CacheKey {
-    type Error = MistLogError;
-
-    fn try_from(value: String) -> Result<Self> {
-        Self::from_str(&value)
-    }
-}
-
-impl<'de> Deserialize<'de> for CacheKey {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::from_str(&raw).map_err(de::Error::custom)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheIndexEntry {
@@ -481,6 +398,8 @@ fn now_unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use tempfile::tempdir;
 
     use super::*;
@@ -490,6 +409,7 @@ mod tests {
     fn sample_entry(name: &str) -> LogEntry {
         LogEntry {
             path: PathBuf::from(format!("/logs/{name}.zevtc")),
+            rel_path: format!("{name}.zevtc"),
             boss_folder: Some("Boss".to_owned()),
             timestamp: None,
             modified_unix_secs: 1000,

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,7 @@ impl fmt::Display for LogTimestamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub path: PathBuf,
+    pub rel_path: String,
     pub boss_folder: Option<String>,
     pub timestamp: Option<LogTimestamp>,
     pub modified_unix_secs: u64,
@@ -185,10 +186,12 @@ pub fn scan_logs_dir(root: &Path) -> Result<Vec<LogEntry>> {
             .map_or(0, |dur| dur.as_secs());
 
         let boss_folder = extract_boss_folder(root, entry.path());
+        let rel_path = compute_rel_path(root, entry.path());
         let timestamp = LogTimestamp::parse_from_filename(file_name);
 
         entries.push(LogEntry {
             path: entry.into_path(),
+            rel_path,
             boss_folder,
             timestamp,
             modified_unix_secs,
@@ -231,16 +234,59 @@ pub(crate) fn build_log_entry(root: &Path, path: &Path) -> Result<Option<LogEntr
         .map_or(0, |dur| dur.as_secs());
 
     let boss_folder = extract_boss_folder(root, path);
+    let rel_path = compute_rel_path(root, path);
     let timestamp = LogTimestamp::parse_from_filename(file_name);
 
     Ok(Some(LogEntry {
         path: path.to_path_buf(),
+        rel_path,
         boss_folder,
         timestamp,
         modified_unix_secs,
         size_bytes: metadata.len(),
         format,
     }))
+}
+
+/// Computes a forward-slash normalized path relative to `root`, falling back to the file name
+/// when `file_path` lies outside `root`.
+pub(crate) fn compute_rel_path(root: &Path, file_path: &Path) -> String {
+    if let Ok(stripped) = file_path.strip_prefix(root) {
+        let mut parts = Vec::new();
+        for component in stripped.components() {
+            if let Component::Normal(segment) = component {
+                parts.push(segment.to_string_lossy().into_owned());
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("/");
+        }
+    }
+
+    file_path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// Resolves a stored forward-slash `rel_path` safely beneath `logs_dir`, ignoring empty, `.`,
+/// and `..` segments.
+///
+/// ```
+/// use std::path::Path;
+/// use mistlog_core::resolve_rel_path;
+///
+/// let full = resolve_rel_path(Path::new("/logs"), "Harvest Temple/20261202-230138.zevtc");
+/// assert_eq!(full, Path::new("/logs/Harvest Temple/20261202-230138.zevtc"));
+/// ```
+pub fn resolve_rel_path(logs_dir: &Path, rel_path: &str) -> PathBuf {
+    let mut out = logs_dir.to_path_buf();
+    for segment in rel_path.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        out.push(segment);
+    }
+    out
 }
 
 fn extract_boss_folder(root: &Path, file_path: &Path) -> Option<String> {
@@ -319,13 +365,16 @@ mod tests {
         assert_eq!(logs.len(), 3);
 
         assert_eq!(logs[0].boss_folder.as_deref(), Some("Dhuum"));
+        assert_eq!(logs[0].rel_path, "Dhuum/20261225-210530.evtc.zip");
         assert_eq!(logs[0].format, LogFormat::EvtcZip);
         assert_eq!(logs[0].size_bytes, 6);
 
         assert_eq!(logs[1].boss_folder, None);
+        assert_eq!(logs[1].rel_path, "20261225-120000.evtc");
         assert_eq!(logs[1].format, LogFormat::Evtc);
 
         assert_eq!(logs[2].boss_folder.as_deref(), Some("Vale Guardian"));
+        assert_eq!(logs[2].rel_path, "Vale Guardian/20261224-200000.zevtc");
         assert_eq!(logs[2].format, LogFormat::Zevtc);
     }
 
@@ -333,6 +382,7 @@ mod tests {
     fn size_guard_handles_zero_and_exact_boundary() {
         let make_entry = |size_bytes| LogEntry {
             path: PathBuf::from("test.zevtc"),
+            rel_path: "test.zevtc".to_owned(),
             boss_folder: None,
             timestamp: None,
             modified_unix_secs: 0,
