@@ -218,7 +218,7 @@ fn best_real_target_for_phase<'a>(log: &'a JsonLog, phase: &JsonPhase) -> Option
 fn find_wipe_target<'a>(
     log: &'a JsonLog,
     primary_target: Option<&'a JsonNpc>,
-) -> Option<&'a JsonNpc> {
+) -> (Option<String>, Option<&'a JsonNpc>) {
     // Prefer the latest active non-breakbar sub-phase's real boss target so multi-boss fights
     // like Harvest Temple CM report the dragon fought at wipe time rather than an unspawned
     // placeholder (`totalHealth == -1`) or an earlier defeated phase boss.
@@ -227,22 +227,31 @@ fn find_wipe_target<'a>(
         .iter()
         .skip(1)
         .filter(|p| !p.breakbar_phase && p.start < log.duration_ms.max(1))
-        .filter_map(|p| best_real_target_for_phase(log, p).map(|t| (p.end, p.start, t)))
-        .max_by_key(|(end, start, _)| (*end, *start))
-        .map(|(_, _, target)| target);
-    if subphase_target.is_some() {
-        return subphase_target;
+        .filter_map(|p| best_real_target_for_phase(log, p).map(|t| (p.end, p.start, p, t)))
+        .max_by_key(|(end, start, _, _)| (*end, *start))
+        .map(|(_, _, phase, target)| {
+            let phase_name = phase
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            (phase_name, Some(target))
+        });
+    if let Some(found) = subphase_target {
+        return found;
     }
 
     if let Some(phase0) = log.phases.first()
         && let Some(target) = best_real_target_for_phase(log, phase0)
     {
-        return Some(target);
+        return (None, Some(target));
     }
 
-    primary_target
+    let fallback = primary_target
         .filter(|t| is_real_boss_target(t))
-        .or(primary_target)
+        .or(primary_target);
+    (None, fallback)
 }
 
 fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> EncounterMeta {
@@ -268,11 +277,13 @@ fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> Enco
         EncounterMode::Normal
     };
 
-    let wipe_hp_percent = if log.success {
-        None
+    let (wipe_phase_name, wipe_hp_percent) = if log.success {
+        (None, None)
     } else {
-        find_wipe_target(log, primary_target)
-            .map(|t| f64_to_f32_finite((100.0 - t.health_percent_burned).clamp(0.0, 100.0)))
+        let (phase_name, target) = find_wipe_target(log, primary_target);
+        let hp =
+            target.map(|t| f64_to_f32_finite((100.0 - t.health_percent_burned).clamp(0.0, 100.0)));
+        (phase_name, hp)
     };
 
     EncounterMeta {
@@ -284,6 +295,7 @@ fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> Enco
         targetless: log.targetless,
         duration_ms: i64_to_u64(log.duration_ms),
         wipe_hp_percent,
+        wipe_phase_name,
         primary_target_name: primary_target.and_then(|t| t.name.clone()),
         time_start_std: log.time_start_std.clone().unwrap_or_default(),
         arc_version: log.arc_version.clone().unwrap_or_default(),
@@ -900,6 +912,7 @@ mod tests {
             (hp - 44.2).abs() < 0.05,
             "expected ~44.2% remaining on active target, got {hp}"
         );
+        assert_eq!(report.encounter.wipe_phase_name, None);
     }
 
     #[test]
@@ -944,6 +957,10 @@ mod tests {
         assert!(
             (hp - 89.9).abs() < 0.05,
             "expected ~89.9% remaining on Primordus, got {hp}"
+        );
+        assert_eq!(
+            report.encounter.wipe_phase_name.as_deref(),
+            Some("Primordus")
         );
     }
 

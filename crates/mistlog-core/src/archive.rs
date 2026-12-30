@@ -18,6 +18,7 @@ pub struct CachedOutcome {
     pub success: bool,
     pub duration_ms: u64,
     pub wipe_hp_percent: Option<f32>,
+    pub wipe_phase_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -383,6 +384,7 @@ mod tests {
             success: false,
             duration_ms: 179_234,
             wipe_hp_percent: Some(44.2),
+            wipe_phase_name: None,
         });
         assert_eq!(entry.display_duration_ms(), Some((179_234, true)));
     }

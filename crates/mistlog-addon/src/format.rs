@@ -233,6 +233,7 @@ mod tests {
             success: true,
             duration_ms: 252_000,
             wipe_hp_percent: None,
+            wipe_phase_name: None,
         };
         let low_wipe = CachedOutcome {
             encounter_name: "HT".to_owned(),
@@ -240,6 +241,7 @@ mod tests {
             success: false,
             duration_ms: 366_000,
             wipe_hp_percent: Some(18.4),
+            wipe_phase_name: Some("Kralkatorrik".to_owned()),
         };
         let high_wipe = CachedOutcome {
             encounter_name: "HT".to_owned(),
@@ -247,6 +249,7 @@ mod tests {
             success: false,
             duration_ms: 54_000,
             wipe_hp_percent: Some(91.0),
+            wipe_phase_name: Some("Purification 2".to_owned()),
         };
         let unknown_wipe = CachedOutcome {
             encounter_name: "X".to_owned(),
@@ -254,6 +257,7 @@ mod tests {
             success: false,
             duration_ms: 10_000,
             wipe_hp_percent: None,
+            wipe_phase_name: None,
         };
 
         assert_eq!(format_res_cell(&kill), "KILL");

@@ -23,7 +23,7 @@ use crate::log_index::{
 };
 use crate::model::{CACHE_SCHEMA_VERSION, CompactReport, EncounterMode};
 
-const DB_SCHEMA_VERSION: i64 = 2;
+const DB_SCHEMA_VERSION: i64 = 3;
 const HTML_DIR_NAME: &str = "html";
 const HTML_SCRIPTS_DIR_NAME: &str = "scripts";
 const META_NEXT_ACCESS_SEQ: &str = "next_access_seq";
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS logs (
     outcome_success INTEGER,
     outcome_duration_ms INTEGER,
     outcome_wipe_hp REAL,
+    outcome_wipe_phase TEXT,
     recorded_by TEXT,
     report_schema_version INTEGER,
     report_blob BLOB,
@@ -441,7 +442,7 @@ impl MistLogStore {
                 evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
                 pinned, dps_report_url, wingman_imported,
                 outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
-                parse_error
+                outcome_wipe_phase, parse_error
              FROM logs",
         )?;
 
@@ -468,7 +469,7 @@ impl MistLogStore {
                 evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
                 pinned, dps_report_url, wingman_imported,
                 outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
-                parse_error
+                outcome_wipe_phase, parse_error
              FROM logs
              WHERE key = ?1",
         )?;
@@ -601,15 +602,7 @@ impl MistLogStore {
             tx.execute("DELETE FROM logs WHERE key = ?1", params![stale])?;
         }
 
-        let existing_species: Option<u16> = tx
-            .query_row(
-                "SELECT species_id FROM logs WHERE key = ?1",
-                params![key.as_str()],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten()
-            .and_then(|v| u16::try_from(v).ok());
+        let existing_species = read_existing_species_tx(&tx, key.as_str())?;
 
         let meta = &report.encounter;
         let (boss_name, category) = resolve_encounter_display(
@@ -627,7 +620,7 @@ impl MistLogStore {
                 boss_name, category,
                 pinned, dps_report_url, wingman_imported,
                 outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
-                recorded_by,
+                outcome_wipe_phase, recorded_by,
                 report_schema_version, report_blob, report_bytes, report_access_seq
              ) VALUES (
                 ?1, ?2, ?3,
@@ -636,8 +629,8 @@ impl MistLogStore {
                 ?13, ?14,
                 ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21, ?22,
-                ?23,
-                ?24, ?25, ?26, ?27
+                ?23, ?24,
+                ?25, ?26, ?27, ?28
              )
              ON CONFLICT(key) DO UPDATE SET
                 boss_name = excluded.boss_name,
@@ -648,6 +641,7 @@ impl MistLogStore {
                 outcome_success = excluded.outcome_success,
                 outcome_duration_ms = excluded.outcome_duration_ms,
                 outcome_wipe_hp = excluded.outcome_wipe_hp,
+                outcome_wipe_phase = excluded.outcome_wipe_phase,
                 recorded_by = excluded.recorded_by,
                 report_schema_version = excluded.report_schema_version,
                 report_blob = excluded.report_blob,
@@ -676,6 +670,7 @@ impl MistLogStore {
                 i64::from(meta.success),
                 u64_to_i64(meta.duration_ms),
                 meta.wipe_hp_percent.map(f64::from),
+                meta.wipe_phase_name.as_deref(),
                 meta.recorded_by,
                 i64::from(CACHE_SCHEMA_VERSION),
                 blob,
@@ -1299,17 +1294,37 @@ fn open_and_init_file(db_path: &Path) -> Result<Connection> {
 }
 
 fn apply_migrations(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    let mut version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if version == 0 {
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute_batch(&format!("PRAGMA user_version = {DB_SCHEMA_VERSION};"))?;
-    } else if version == 1 {
+        return Ok(());
+    }
+    if version < 2 {
         conn.execute_batch(
             "ALTER TABLE logs ADD COLUMN parse_error TEXT;
              PRAGMA user_version = 2;",
         )?;
+        version = 2;
+    }
+    if version < 3 {
+        conn.execute_batch(
+            "ALTER TABLE logs ADD COLUMN outcome_wipe_phase TEXT;
+             PRAGMA user_version = 3;",
+        )?;
     }
     Ok(())
+}
+
+fn read_existing_species_tx(tx: &Transaction<'_>, key: &str) -> Result<Option<u16>> {
+    tx.query_row(
+        "SELECT species_id FROM logs WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .optional()
+    .map(|opt| opt.flatten().and_then(|v| u16::try_from(v).ok()))
+    .map_err(MistLogError::from)
 }
 
 fn is_corruption_error(err: &MistLogError) -> bool {
@@ -1704,7 +1719,8 @@ fn row_to_archive_entry(
     let outcome_success: Option<i64> = row.get(23)?;
     let outcome_duration_ms: Option<i64> = row.get(24)?;
     let outcome_wipe_hp: Option<f64> = row.get(25)?;
-    let parse_error: Option<String> = row.get(26)?;
+    let outcome_wipe_phase: Option<String> = row.get(26)?;
+    let parse_error: Option<String> = row.get(27)?;
 
     #[allow(clippy::cast_possible_truncation)]
     let outcome = match (
@@ -1720,6 +1736,7 @@ fn row_to_archive_entry(
                 success: success != 0,
                 duration_ms: i64_to_u64(duration_ms),
                 wipe_hp_percent: outcome_wipe_hp.map(|v| v as f32),
+                wipe_phase_name: outcome_wipe_phase,
             })
         }
         _ => None,
@@ -1877,6 +1894,7 @@ mod tests {
                 targetless: false,
                 duration_ms: 123_456,
                 wipe_hp_percent: wipe_hp,
+                wipe_phase_name: None,
                 primary_target_name: Some(name.to_owned()),
                 time_start_std: "2026-12-01 20:00:00 +01:00".to_owned(),
                 arc_version: "EVTC20261201".to_owned(),
@@ -2454,7 +2472,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         store.rescan(&logs_dir).unwrap();
         assert!(
@@ -2468,14 +2486,18 @@ mod tests {
             Some("No valid targets found for full log phase")
         );
 
-        let _ = store
-            .put_report(
-                &scanned[0],
-                &sample_report("Harvest Temple", EncounterMode::Normal, false, Some(99.0)),
-            )
-            .unwrap();
+        let mut report = sample_report("Harvest Temple", EncounterMode::Normal, false, Some(99.0));
+        report.encounter.wipe_phase_name = Some("Purification 2".to_owned());
+        let _ = store.put_report(&scanned[0], &report).unwrap();
         let cleared = store.get_entry(&logs_dir, &key).unwrap().unwrap();
         assert_eq!(cleared.parse_error, None);
+        assert_eq!(
+            cleared
+                .outcome
+                .as_ref()
+                .and_then(|o| o.wipe_phase_name.as_deref()),
+            Some("Purification 2")
+        );
     }
 
     #[test]
