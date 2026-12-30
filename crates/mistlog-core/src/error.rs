@@ -69,6 +69,35 @@ impl MistLogError {
             source,
         }
     }
+
+    /// Returns `true` when `GW2EICLI` rejected the log file itself (for example missing boss
+    /// target or too short), meaning automatic retries will never succeed.
+    pub fn is_permanent_log_error(&self) -> bool {
+        matches!(
+            self,
+            Self::EiProcessFailed { reason, .. }
+                if reason.eq_ignore_ascii_case("FileContent")
+                    || reason.eq_ignore_ascii_case("TooShort")
+        )
+    }
+
+    /// Returns a concise user-facing error summary when [`Self::is_permanent_log_error`] is true.
+    pub fn permanent_error_summary(&self) -> Option<String> {
+        if !self.is_permanent_log_error() {
+            return None;
+        }
+        match self {
+            Self::EiProcessFailed { reason, stderr, .. } => {
+                let trimmed = stderr.trim();
+                if trimmed.is_empty() {
+                    Some(reason.clone())
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, MistLogError>;

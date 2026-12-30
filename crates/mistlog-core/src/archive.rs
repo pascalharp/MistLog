@@ -39,6 +39,7 @@ pub struct ArchiveEntry {
     pub pinned: bool,
     pub dps_report_url: Option<String>,
     pub wingman_imported: bool,
+    pub parse_error: Option<String>,
     pub outcome: Option<CachedOutcome>,
 }
 
@@ -284,6 +285,7 @@ mod tests {
             pinned: true,
             dps_report_url: None,
             wingman_imported: false,
+            parse_error: None,
             outcome: None,
         };
 
@@ -370,6 +372,7 @@ mod tests {
             pinned: false,
             dps_report_url: None,
             wingman_imported: false,
+            parse_error: None,
             outcome: None,
         };
         assert_eq!(entry.display_duration_ms(), Some((179_000, false)));

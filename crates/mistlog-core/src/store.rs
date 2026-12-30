@@ -23,7 +23,7 @@ use crate::log_index::{
 };
 use crate::model::{CACHE_SCHEMA_VERSION, CompactReport, EncounterMode};
 
-const DB_SCHEMA_VERSION: i64 = 1;
+const DB_SCHEMA_VERSION: i64 = 2;
 const HTML_DIR_NAME: &str = "html";
 const HTML_SCRIPTS_DIR_NAME: &str = "scripts";
 const META_NEXT_ACCESS_SEQ: &str = "next_access_seq";
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS logs (
     pinned INTEGER NOT NULL DEFAULT 0,
     dps_report_url TEXT,
     wingman_imported INTEGER NOT NULL DEFAULT 0,
+    parse_error TEXT,
     outcome_name TEXT,
     outcome_mode TEXT,
     outcome_success INTEGER,
@@ -439,7 +440,8 @@ impl MistLogStore {
                 modified_unix_secs, size_bytes, format,
                 evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
                 pinned, dps_report_url, wingman_imported,
-                outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp
+                outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
+                parse_error
              FROM logs",
         )?;
 
@@ -465,7 +467,8 @@ impl MistLogStore {
                 modified_unix_secs, size_bytes, format,
                 evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
                 pinned, dps_report_url, wingman_imported,
-                outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp
+                outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
+                parse_error
              FROM logs
              WHERE key = ?1",
         )?;
@@ -559,6 +562,20 @@ impl MistLogStore {
         Ok(changed > 0)
     }
 
+    /// Persists or clears a permanent `GW2EICLI` content failure message for `key` so automatic
+    /// backlog and click-to-parse flows stop retrying invalid logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Sqlite`] if the update fails.
+    pub fn set_parse_error(&mut self, key: &CacheKey, error: Option<&str>) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE logs SET parse_error = ?1 WHERE key = ?2",
+            params![error, key.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Stores a normalized [`CompactReport`] in SQLite, updates the log's permanent outcome and
     /// `log_players` rows, and trims excess `report_blob` payloads via non-destructive LRU
     /// eviction (never evicting `entry`'s key or erasing metadata/pins/upload links).
@@ -625,6 +642,7 @@ impl MistLogStore {
              ON CONFLICT(key) DO UPDATE SET
                 boss_name = excluded.boss_name,
                 category = excluded.category,
+                parse_error = NULL,
                 outcome_name = excluded.outcome_name,
                 outcome_mode = excluded.outcome_mode,
                 outcome_success = excluded.outcome_success,
@@ -1282,9 +1300,14 @@ fn open_and_init_file(db_path: &Path) -> Result<Connection> {
 
 fn apply_migrations(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-    if version < DB_SCHEMA_VERSION {
+    if version == 0 {
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute_batch(&format!("PRAGMA user_version = {DB_SCHEMA_VERSION};"))?;
+    } else if version == 1 {
+        conn.execute_batch(
+            "ALTER TABLE logs ADD COLUMN parse_error TEXT;
+             PRAGMA user_version = 2;",
+        )?;
     }
     Ok(())
 }
@@ -1681,6 +1704,7 @@ fn row_to_archive_entry(
     let outcome_success: Option<i64> = row.get(23)?;
     let outcome_duration_ms: Option<i64> = row.get(24)?;
     let outcome_wipe_hp: Option<f64> = row.get(25)?;
+    let parse_error: Option<String> = row.get(26)?;
 
     #[allow(clippy::cast_possible_truncation)]
     let outcome = match (
@@ -1719,6 +1743,7 @@ fn row_to_archive_entry(
         pinned,
         dps_report_url,
         wingman_imported,
+        parse_error,
         outcome,
     })
 }
@@ -2370,5 +2395,85 @@ mod tests {
         assert!(!h1.exists());
         assert!(h2.exists());
         assert!(script.exists());
+    }
+
+    #[test]
+    fn v1_to_v2_migration_adds_parse_error_and_put_report_clears_it() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mistlog.db");
+        let cache_root = dir.path().join("cache");
+        let logs_dir = dir.path().join("cbtlogs");
+        write_zevtc(&logs_dir.join("HT/20261202-221620.zevtc"), 43488, 128);
+        let scanned = scan_logs_dir(&logs_dir).unwrap();
+        let key = CacheKey::from_log_entry(&scanned[0]);
+
+        // Create a v1 database without the `parse_error` column.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, int_val INTEGER NOT NULL);
+                 INSERT INTO meta (key, int_val) VALUES ('next_access_seq', 1);
+                 CREATE TABLE logs (
+                     key TEXT PRIMARY KEY, rel_path TEXT NOT NULL UNIQUE, boss_folder TEXT,
+                     ts_year INTEGER, ts_month INTEGER, ts_day INTEGER,
+                     ts_hour INTEGER, ts_minute INTEGER, ts_second INTEGER,
+                     modified_unix_secs INTEGER NOT NULL, size_bytes INTEGER NOT NULL,
+                     format TEXT NOT NULL, evtc_date TEXT, revision INTEGER,
+                     species_id INTEGER, boss_name TEXT NOT NULL, category TEXT NOT NULL,
+                     approx_duration_secs INTEGER, pinned INTEGER NOT NULL DEFAULT 0,
+                     dps_report_url TEXT, wingman_imported INTEGER NOT NULL DEFAULT 0,
+                     outcome_name TEXT, outcome_mode TEXT, outcome_success INTEGER,
+                     outcome_duration_ms INTEGER, outcome_wipe_hp REAL, recorded_by TEXT,
+                     report_schema_version INTEGER, report_blob BLOB,
+                     report_bytes INTEGER NOT NULL DEFAULT 0,
+                     report_access_seq INTEGER NOT NULL DEFAULT 0,
+                     html_cached INTEGER NOT NULL DEFAULT 0,
+                     html_bytes INTEGER NOT NULL DEFAULT 0,
+                     html_access_seq INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE log_players (
+                     log_key TEXT NOT NULL REFERENCES logs(key) ON DELETE CASCADE,
+                     player_index INTEGER NOT NULL,
+                     account TEXT NOT NULL,
+                     character_name TEXT NOT NULL,
+                     profession TEXT NOT NULL,
+                     subgroup INTEGER NOT NULL,
+                     target_dps INTEGER NOT NULL,
+                     all_dps INTEGER NOT NULL,
+                     target_breakbar REAL NOT NULL,
+                     PRIMARY KEY (log_key, player_index)
+                 );
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let mut store = MistLogStore::open(db_path, &cache_root, default_limits()).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+
+        store.rescan(&logs_dir).unwrap();
+        assert!(
+            store
+                .set_parse_error(&key, Some("No valid targets found for full log phase"))
+                .unwrap()
+        );
+        let flagged = store.get_entry(&logs_dir, &key).unwrap().unwrap();
+        assert_eq!(
+            flagged.parse_error.as_deref(),
+            Some("No valid targets found for full log phase")
+        );
+
+        let _ = store
+            .put_report(
+                &scanned[0],
+                &sample_report("Harvest Temple", EncounterMode::Normal, false, Some(99.0)),
+            )
+            .unwrap();
+        let cleared = store.get_entry(&logs_dir, &key).unwrap().unwrap();
+        assert_eq!(cleared.parse_error, None);
     }
 }

@@ -19,6 +19,7 @@ use crate::parser::{LogParser, RawJsonOutput};
 static NEXT_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
 
 const PROCESSED_PREFIX: &str = "Processed - ";
+const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_FAST_JSON_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_LOCAL_HTML_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -123,6 +124,7 @@ pub struct EiRunner {
     executable: PathBuf,
     work_root: PathBuf,
     memory_limit_mb: u64,
+    spawn_timeout: Duration,
     fast_json_timeout: Duration,
     local_html_timeout: Duration,
     semaphore: Arc<Semaphore>,
@@ -166,6 +168,7 @@ impl EiRunner {
             executable,
             work_root,
             memory_limit_mb,
+            spawn_timeout: DEFAULT_SPAWN_TIMEOUT,
             fast_json_timeout: DEFAULT_FAST_JSON_TIMEOUT,
             local_html_timeout: DEFAULT_LOCAL_HTML_TIMEOUT,
             semaphore: Arc::new(Semaphore::new(1)),
@@ -175,6 +178,7 @@ impl EiRunner {
     /// Overrides the per-invocation timeouts for fast JSON and offline HTML runs.
     #[must_use]
     pub fn with_timeouts(mut self, fast_json: Duration, local_html: Duration) -> Self {
+        self.spawn_timeout = fast_json.min(DEFAULT_SPAWN_TIMEOUT);
         self.fast_json_timeout = fast_json;
         self.local_html_timeout = local_html;
         self
@@ -278,8 +282,12 @@ impl EiRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        let spawn_timeout = self.spawn_timeout.min(timeout);
+        let spawn_deadline = tokio::time::Instant::now() + spawn_timeout;
         let deadline = tokio::time::Instant::now() + timeout;
-        let child = spawn_command_with_deadline(cmd, deadline, timeout.as_secs(), &cancel).await?;
+        let child =
+            spawn_command_with_deadline(cmd, spawn_deadline, spawn_timeout.as_secs(), &cancel)
+                .await?;
         let output = tokio::select! {
             () = cancel.cancelled() => return Err(MistLogError::Cancelled),
             () = tokio::time::sleep_until(deadline) => {
@@ -390,14 +398,11 @@ impl EiRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let spawn_deadline = tokio::time::Instant::now() + self.fast_json_timeout;
-        let mut child = spawn_command_with_deadline(
-            cmd,
-            spawn_deadline,
-            self.fast_json_timeout.as_secs(),
-            &cancel,
-        )
-        .await?;
+        let spawn_timeout = self.spawn_timeout.min(self.fast_json_timeout);
+        let spawn_deadline = tokio::time::Instant::now() + spawn_timeout;
+        let mut child =
+            spawn_command_with_deadline(cmd, spawn_deadline, spawn_timeout.as_secs(), &cancel)
+                .await?;
 
         let stdout = child.stdout.take();
         let stderr_task = child.stderr.take().map(|mut err_pipe| {
