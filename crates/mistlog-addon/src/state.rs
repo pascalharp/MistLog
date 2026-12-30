@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use mistlog_core::{
-    AppConfig, ArchiveEntry, CacheKey, CompactReport, EiManager, EiReleaseInfo, EiRunner,
-    EiRuntimeStatus, LogEntry, LogParser, LogWatcher, LogWatcherConfig, MistLogError,
+    AppConfig, ArchiveEntry, BatchItemOutput, CacheKey, CompactReport, EiManager, EiReleaseInfo,
+    EiRunner, EiRuntimeStatus, LogEntry, LogParser, LogWatcher, LogWatcherConfig, MistLogError,
     ResolvedLogDir, StoreHandle, StoreLimits, StoreSnapshot, StoreWorker, WatcherEvent,
     open_in_shell, parse_and_normalize_file, resolve_logs_dir,
 };
@@ -22,6 +22,7 @@ const WM_KEYDOWN: u32 = 0x0100;
 const VK_ESCAPE: usize = 0x1B;
 const BACKLOG_STARTUP_DELAY: Duration = Duration::from_secs(6);
 const BACKLOG_PACE_DELAY: Duration = Duration::from_millis(750);
+const MAX_BATCH_CHUNK_SIZE: usize = 25;
 
 static MAIN_OPEN: AtomicBool = AtomicBool::new(false);
 static SUMMARY_UNDOCKED: AtomicBool = AtomicBool::new(false);
@@ -236,13 +237,25 @@ enum InternalEvent {
     EiInstallFinished {
         result: mistlog_core::Result<(String, EiRuntimeStatus)>,
     },
+    BatchItemFinished {
+        key: CacheKey,
+        snapshot: Option<StoreSnapshot>,
+        result: Box<mistlog_core::Result<CompactReport>>,
+    },
+    BatchFinished {
+        cancelled: bool,
+        remaining: Vec<WorkItem>,
+        error: Option<String>,
+    },
     WakeScheduler,
 }
 
 struct ActiveJob {
     key: CacheKey,
+    batch_keys: VecDeque<CacheKey>,
     is_html: bool,
     priority: JobPriority,
+    preempted: bool,
     cancel: CancellationToken,
 }
 
@@ -540,7 +553,7 @@ impl EngineContext {
         if !matches!(self.ei_status, Some(EiRuntimeStatus::Ready { .. })) {
             return;
         }
-        self.cancel_low_priority_job_except(Some(&entry.key));
+        self.cancel_low_priority_job_except(Some(&entry.key), true);
         self.enqueue(WorkItem::Parse {
             key: entry.key.clone(),
             entry: log_entry_from_archive(entry),
@@ -553,9 +566,10 @@ impl EngineContext {
     }
 
     fn is_active(&self, key: &CacheKey, is_html: bool) -> bool {
-        self.active_job
-            .as_ref()
-            .is_some_and(|job| job.is_html == is_html && &job.key == key)
+        self.active_job.as_ref().is_some_and(|job| {
+            job.is_html == is_html
+                && (&job.key == key || (!is_html && job.batch_keys.contains(key)))
+        })
     }
 
     fn is_key_queued_or_active(&self, key: &CacheKey, is_html: bool) -> bool {
@@ -641,11 +655,14 @@ impl EngineContext {
         }
     }
 
-    fn cancel_low_priority_job_except(&mut self, keep_key: Option<&CacheKey>) {
-        if let Some(job) = self.active_job.as_ref()
+    fn cancel_low_priority_job_except(&mut self, keep_key: Option<&CacheKey>, preempt: bool) {
+        if let Some(job) = self.active_job.as_mut()
             && job.priority == JobPriority::Low
             && keep_key != Some(&job.key)
         {
+            if preempt {
+                job.preempted = true;
+            }
             job.cancel.cancel();
         }
     }
@@ -671,27 +688,153 @@ impl EngineContext {
         if self.active_job.is_some() {
             return;
         }
-        let item = if let Some(high) = self.high_queue.pop_front() {
-            high
-        } else if !self.low_queue.is_empty() {
-            if let Some(ready_at) = self.backlog_ready_at {
-                let now = Instant::now();
-                if now < ready_at {
-                    self.schedule_backlog_wakeup(ready_at.saturating_duration_since(now));
-                    self.publish_batch_progress();
-                    return;
-                }
-            }
-            let Some(low) = self.low_queue.pop_front() else {
+        if let Some(high) = self.high_queue.pop_front() {
+            self.dispatch_single_item(high);
+            return;
+        }
+        if self.low_queue.is_empty() {
+            self.publish_batch_progress();
+            return;
+        }
+        if let Some(ready_at) = self.backlog_ready_at {
+            let now = Instant::now();
+            if now < ready_at {
+                self.schedule_backlog_wakeup(ready_at.saturating_duration_since(now));
                 self.publish_batch_progress();
                 return;
-            };
-            low
+            }
+        }
+
+        if self.low_queue.len() >= 2 && self.low_queue.iter().take(2).all(|item| !item.is_html()) {
+            let mut batch_items =
+                Vec::with_capacity(self.low_queue.len().min(MAX_BATCH_CHUNK_SIZE));
+            while batch_items.len() < MAX_BATCH_CHUNK_SIZE {
+                if self.low_queue.front().is_some_and(|item| !item.is_html()) {
+                    if let Some(item) = self.low_queue.pop_front() {
+                        batch_items.push(item);
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.dispatch_batch_items(batch_items);
+            return;
+        }
+
+        if let Some(low) = self.low_queue.pop_front() {
+            self.dispatch_single_item(low);
         } else {
             self.publish_batch_progress();
+        }
+    }
+
+    fn dispatch_batch_items(&mut self, batch_items: Vec<WorkItem>) {
+        let Some(executable) = ei_executable_from_status(self.ei_status.as_ref()) else {
+            update_snapshot(&self.snapshot, |snap| {
+                snap.parsing_key = None;
+                snap.parse_in_progress = None;
+                snap.parse_error = Some(
+                    "GW2EICLI is not ready. Configure or install it in Nexus Options.".to_owned(),
+                );
+            });
             return;
         };
 
+        let mut entries = Vec::with_capacity(batch_items.len());
+        let mut batch_keys = VecDeque::with_capacity(batch_items.len());
+        let mut first_label = String::new();
+        for item in batch_items {
+            if let WorkItem::Parse {
+                key, entry, label, ..
+            } = item
+            {
+                if first_label.is_empty() {
+                    first_label = label;
+                }
+                batch_keys.push_back(key.clone());
+                entries.push((key, entry));
+            }
+        }
+        let Some(active_key) = batch_keys.front().cloned() else {
+            return;
+        };
+
+        let job_cancel = self.root_cancel.child_token();
+        let task_cancel = job_cancel.clone();
+        let tx = self.internal_tx.clone();
+        let work_dir = self.addon_dir.join("work");
+        let memory_limit_mb = self.config.ei_memory_limit_mb;
+        let store_handle = self.store_handle();
+        let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
+
+        let parsing_key = active_key.clone();
+        update_snapshot(&self.snapshot, |snap| {
+            snap.parsing_key = Some(parsing_key);
+            snap.parse_in_progress = Some(first_label);
+            snap.parse_error = None;
+        });
+
+        tokio::spawn(async move {
+            let paths: Vec<PathBuf> = entries
+                .iter()
+                .map(|(_, entry)| entry.path.clone())
+                .collect();
+            let (item_tx, item_rx) = mpsc::unbounded_channel::<BatchItemOutput>();
+            let consumer = tokio::spawn(run_batch_consumer(
+                item_rx,
+                entries.clone(),
+                store_handle,
+                logs_dir,
+                tx.clone(),
+            ));
+
+            let runner = EiRunner::new(executable, work_dir, memory_limit_mb);
+            let run_res = runner
+                .parse_batch_to_raw_json(&paths, item_tx, task_cancel)
+                .await;
+            let completed = consumer.await.unwrap_or_default();
+
+            let remaining: Vec<WorkItem> = entries
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| !completed.contains(idx))
+                .map(|(_, (key, entry))| WorkItem::Parse {
+                    label: entry
+                        .timestamp
+                        .map_or_else(|| entry.rel_path.clone(), |t| t.to_string()),
+                    key,
+                    entry,
+                    priority: JobPriority::Low,
+                    auto_select: false,
+                    auto_html: false,
+                })
+                .collect();
+
+            let (cancelled, error) = match run_res {
+                Ok(()) => (false, None),
+                Err(MistLogError::Cancelled) => (true, None),
+                Err(err) => (false, Some(err.to_string())),
+            };
+
+            let _ = tx.send(InternalEvent::BatchFinished {
+                cancelled,
+                remaining,
+                error,
+            });
+        });
+
+        self.active_job = Some(ActiveJob {
+            key: active_key,
+            batch_keys,
+            is_html: false,
+            priority: JobPriority::Low,
+            preempted: false,
+            cancel: job_cancel,
+        });
+        self.publish_batch_progress();
+    }
+
+    fn dispatch_single_item(&mut self, item: WorkItem) {
         let Some(executable) = ei_executable_from_status(self.ei_status.as_ref()) else {
             let msg = "GW2EICLI is not ready. Configure or install it in Nexus Options.";
             if item.is_html() {
@@ -762,8 +905,10 @@ impl EngineContext {
 
         self.active_job = Some(ActiveJob {
             key: active_key,
+            batch_keys: VecDeque::new(),
             is_html: active_is_html,
             priority,
+            preempted: false,
             cancel: job_cancel,
         });
         self.publish_batch_progress();
@@ -945,7 +1090,7 @@ impl EngineContext {
                 self.low_queue.clear();
                 self.batch_total = 0;
                 self.batch_done = 0;
-                self.cancel_low_priority_job_except(None);
+                self.cancel_low_priority_job_except(None, false);
                 self.publish_batch_progress();
             }
             EngineCommand::CheckEiUpdates => {
@@ -1138,11 +1283,23 @@ impl EngineContext {
             return;
         }
 
-        if self.is_active(&key, false) {
+        let is_current_active = self
+            .active_job
+            .as_ref()
+            .is_some_and(|job| !job.is_html && job.key == key);
+        if is_current_active {
             return;
         }
         if priority == JobPriority::High {
-            self.cancel_low_priority_job_except(Some(&key));
+            self.cancel_low_priority_job_except(Some(&key), true);
+        }
+        // If the requested key is sitting later in an active batch, remove it from batch_keys
+        // only after preempting so enqueue places it onto high_queue cleanly.
+        if let Some(job) = self.active_job.as_mut()
+            && job.priority == JobPriority::Low
+            && job.key != key
+        {
+            job.batch_keys.retain(|k| k != &key);
         }
         self.enqueue(WorkItem::Parse {
             key,
@@ -1181,7 +1338,7 @@ impl EngineContext {
             return;
         };
 
-        self.cancel_low_priority_job_except(None);
+        self.cancel_low_priority_job_except(None, true);
         self.enqueue(WorkItem::Html {
             key,
             path: entry.path.clone(),
@@ -1377,7 +1534,7 @@ impl EngineContext {
             self.low_queue.clear();
             self.batch_total = 0;
             self.batch_done = 0;
-            self.cancel_low_priority_job_except(None);
+            self.cancel_low_priority_job_except(None, false);
             self.publish_batch_progress();
         }
     }
@@ -1463,11 +1620,111 @@ impl EngineContext {
                     }
                 }
             }
+            InternalEvent::BatchItemFinished {
+                key,
+                snapshot,
+                result,
+            } => {
+                self.handle_batch_item_finished(&key, snapshot, *result);
+            }
+            InternalEvent::BatchFinished {
+                cancelled,
+                remaining,
+                error,
+            } => {
+                self.handle_batch_finished(cancelled, remaining, error);
+            }
             InternalEvent::WakeScheduler => {
                 self.backlog_wake_scheduled = false;
                 self.maybe_spawn_next_job();
             }
         }
+    }
+
+    fn handle_batch_item_finished(
+        &mut self,
+        key: &CacheKey,
+        snapshot: Option<StoreSnapshot>,
+        result: mistlog_core::Result<CompactReport>,
+    ) {
+        if self.batch_total > 0 {
+            self.batch_done = self.batch_done.saturating_add(1);
+        }
+        let next_key = if let Some(job) = self.active_job.as_mut() {
+            job.batch_keys.retain(|k| k != key);
+            if let Some(front) = job.batch_keys.front().cloned() {
+                job.key = front.clone();
+                Some(front)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match result {
+            Ok(report) => {
+                let report_arc = Arc::new(report);
+                update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = next_key;
+                    if snap.active_key.as_ref() == Some(key) {
+                        snap.active_report = Some(Arc::clone(&report_arc));
+                        snap.parse_error = None;
+                    }
+                });
+                if let Some(snap) = snapshot {
+                    self.apply_store_snapshot(snap);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(key = %key, error = %err, "batch parse item failed");
+                update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = next_key;
+                    if snap.active_key.as_ref() == Some(key) {
+                        snap.parse_error = Some(err.to_string());
+                    }
+                });
+            }
+        }
+        self.publish_batch_progress();
+    }
+
+    fn handle_batch_finished(
+        &mut self,
+        cancelled: bool,
+        remaining: Vec<WorkItem>,
+        error: Option<String>,
+    ) {
+        let preempted = self.active_job.as_ref().is_some_and(|job| job.preempted);
+        self.active_job = None;
+        self.backlog_ready_at = Some(Instant::now() + BACKLOG_PACE_DELAY);
+        update_snapshot(&self.snapshot, |snap| {
+            snap.parsing_key = None;
+            snap.parse_in_progress = None;
+            if let Some(ref err_msg) = error
+                && snap.parse_error.is_none()
+            {
+                snap.parse_error = Some(err_msg.clone());
+            }
+        });
+
+        if let Some(err_msg) = error {
+            tracing::warn!(error = %err_msg, "batch parse exited with error");
+        }
+
+        if cancelled && preempted {
+            for item in remaining {
+                let already_queued = self
+                    .high_queue
+                    .iter()
+                    .chain(self.low_queue.iter())
+                    .any(|existing| !existing.is_html() && existing.key() == item.key());
+                if !already_queued {
+                    self.low_queue.push_back(item);
+                }
+            }
+        }
+        self.maybe_spawn_next_job();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1565,6 +1822,67 @@ impl EngineContext {
         }
         self.maybe_spawn_next_job();
     }
+}
+
+async fn run_batch_consumer(
+    mut item_rx: mpsc::UnboundedReceiver<BatchItemOutput>,
+    consumer_entries: Vec<(CacheKey, LogEntry)>,
+    store_handle: Option<StoreHandle>,
+    logs_dir: Option<PathBuf>,
+    consumer_tx: mpsc::UnboundedSender<InternalEvent>,
+) -> HashSet<usize> {
+    let mut completed = HashSet::new();
+    while let Some(item) = item_rx.recv().await {
+        let Some((key, entry)) = consumer_entries.get(item.log_index).cloned() else {
+            continue;
+        };
+        completed.insert(item.log_index);
+        let mut snapshot = None;
+        let result = match item.result {
+            Ok(json_file) => {
+                let parse_res = tokio::task::spawn_blocking(move || {
+                    let report = parse_and_normalize_file(&json_file.json_path)?;
+                    drop(json_file);
+                    Ok::<_, MistLogError>(report)
+                })
+                .await;
+                match parse_res {
+                    Ok(Ok(report)) => {
+                        if let Some(ref handle) = store_handle {
+                            let report_for_db = report.clone();
+                            let entry_for_db = entry;
+                            let logs_dir_clone = logs_dir.clone();
+                            match handle
+                                .call(move |store| {
+                                    let _ = store.put_report(&entry_for_db, &report_for_db)?;
+                                    store.snapshot(logs_dir_clone.as_deref())
+                                })
+                                .await
+                            {
+                                Ok(snap) => snapshot = Some(snap),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to persist batch report in mistlog.db"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(report)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(err) => Err(MistLogError::TaskJoin(err.to_string())),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        let _ = consumer_tx.send(InternalEvent::BatchItemFinished {
+            key,
+            snapshot,
+            result: Box::new(result),
+        });
+    }
+    completed
 }
 
 struct InitBundle {
