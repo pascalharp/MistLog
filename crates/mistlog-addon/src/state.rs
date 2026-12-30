@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mistlog_core::{
     AppConfig, ArchiveEntry, CacheKey, CompactReport, EiManager, EiReleaseInfo, EiRunner,
@@ -20,6 +20,8 @@ pub const WINDOW_SUMMARY_TITLE: &str = "MistLog - Encounter Summary";
 
 const WM_KEYDOWN: u32 = 0x0100;
 const VK_ESCAPE: usize = 0x1B;
+const BACKLOG_STARTUP_DELAY: Duration = Duration::from_secs(6);
+const BACKLOG_PACE_DELAY: Duration = Duration::from_millis(750);
 
 static MAIN_OPEN: AtomicBool = AtomicBool::new(false);
 static SUMMARY_UNDOCKED: AtomicBool = AtomicBool::new(false);
@@ -234,10 +236,12 @@ enum InternalEvent {
     EiInstallFinished {
         result: mistlog_core::Result<(String, EiRuntimeStatus)>,
     },
+    WakeScheduler,
 }
 
 struct ActiveJob {
     key: CacheKey,
+    is_html: bool,
     priority: JobPriority,
     cancel: CancellationToken,
 }
@@ -258,6 +262,8 @@ struct EngineContext {
     high_queue: VecDeque<WorkItem>,
     low_queue: VecDeque<WorkItem>,
     active_job: Option<ActiveJob>,
+    backlog_ready_at: Option<Instant>,
+    backlog_wake_scheduled: bool,
     batch_total: usize,
     batch_done: usize,
     snapshot: Arc<RwLock<UiSnapshot>>,
@@ -534,6 +540,7 @@ impl EngineContext {
         if !matches!(self.ei_status, Some(EiRuntimeStatus::Ready { .. })) {
             return;
         }
+        self.cancel_low_priority_job_except(Some(&entry.key));
         self.enqueue(WorkItem::Parse {
             key: entry.key.clone(),
             entry: log_entry_from_archive(entry),
@@ -545,9 +552,14 @@ impl EngineContext {
         self.maybe_spawn_next_job();
     }
 
+    fn is_active(&self, key: &CacheKey, is_html: bool) -> bool {
+        self.active_job
+            .as_ref()
+            .is_some_and(|job| job.is_html == is_html && &job.key == key)
+    }
+
     fn is_key_queued_or_active(&self, key: &CacheKey, is_html: bool) -> bool {
-        let active_match = !is_html && self.active_job.as_ref().is_some_and(|job| &job.key == key);
-        active_match
+        self.is_active(key, is_html)
             || self
                 .high_queue
                 .iter()
@@ -592,33 +604,90 @@ impl EngineContext {
     }
 
     fn enqueue(&mut self, item: WorkItem) {
-        if self.is_key_queued_or_active(item.key(), item.is_html()) {
+        if self.is_active(item.key(), item.is_html()) {
             return;
         }
 
         match item.priority() {
-            JobPriority::High => self.high_queue.push_front(item),
-            JobPriority::Low => self.low_queue.push_back(item),
+            JobPriority::High => {
+                if self.high_queue.iter().any(|existing| {
+                    existing.is_html() == item.is_html() && existing.key() == item.key()
+                }) {
+                    return;
+                }
+                let before = self.low_queue.len();
+                self.low_queue.retain(|existing| {
+                    !(existing.is_html() == item.is_html() && existing.key() == item.key())
+                });
+                let promoted = before.saturating_sub(self.low_queue.len());
+                if promoted > 0 {
+                    self.batch_total = self.batch_total.saturating_sub(promoted);
+                }
+                self.high_queue.push_front(item);
+            }
+            JobPriority::Low => {
+                if self
+                    .high_queue
+                    .iter()
+                    .chain(self.low_queue.iter())
+                    .any(|existing| {
+                        existing.is_html() == item.is_html() && existing.key() == item.key()
+                    })
+                {
+                    return;
+                }
+                self.low_queue.push_back(item);
+            }
         }
     }
 
-    fn cancel_low_priority_job(&mut self) {
+    fn cancel_low_priority_job_except(&mut self, keep_key: Option<&CacheKey>) {
         if let Some(job) = self.active_job.as_ref()
             && job.priority == JobPriority::Low
+            && keep_key != Some(&job.key)
         {
             job.cancel.cancel();
         }
+    }
+
+    fn schedule_backlog_wakeup(&mut self, delay: Duration) {
+        if self.backlog_wake_scheduled {
+            return;
+        }
+        self.backlog_wake_scheduled = true;
+        let tx = self.internal_tx.clone();
+        let cancel = self.root_cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(delay) => {
+                    let _ = tx.send(InternalEvent::WakeScheduler);
+                }
+            }
+        });
     }
 
     fn maybe_spawn_next_job(&mut self) {
         if self.active_job.is_some() {
             return;
         }
-        let Some(item) = self
-            .high_queue
-            .pop_front()
-            .or_else(|| self.low_queue.pop_front())
-        else {
+        let item = if let Some(high) = self.high_queue.pop_front() {
+            high
+        } else if !self.low_queue.is_empty() {
+            if let Some(ready_at) = self.backlog_ready_at {
+                let now = Instant::now();
+                if now < ready_at {
+                    self.schedule_backlog_wakeup(ready_at.saturating_duration_since(now));
+                    self.publish_batch_progress();
+                    return;
+                }
+            }
+            let Some(low) = self.low_queue.pop_front() else {
+                self.publish_batch_progress();
+                return;
+            };
+            low
+        } else {
             self.publish_batch_progress();
             return;
         };
@@ -642,6 +711,7 @@ impl EngineContext {
         };
 
         let active_key = item.key().clone();
+        let active_is_html = item.is_html();
         let priority = item.priority();
         let job_cancel = self.root_cancel.child_token();
         let task_cancel = job_cancel.clone();
@@ -692,6 +762,7 @@ impl EngineContext {
 
         self.active_job = Some(ActiveJob {
             key: active_key,
+            is_html: active_is_html,
             priority,
             cancel: job_cancel,
         });
@@ -874,7 +945,7 @@ impl EngineContext {
                 self.low_queue.clear();
                 self.batch_total = 0;
                 self.batch_done = 0;
-                self.cancel_low_priority_job();
+                self.cancel_low_priority_job_except(None);
                 self.publish_batch_progress();
             }
             EngineCommand::CheckEiUpdates => {
@@ -1067,8 +1138,11 @@ impl EngineContext {
             return;
         }
 
+        if self.is_active(&key, false) {
+            return;
+        }
         if priority == JobPriority::High {
-            self.cancel_low_priority_job();
+            self.cancel_low_priority_job_except(Some(&key));
         }
         self.enqueue(WorkItem::Parse {
             key,
@@ -1107,7 +1181,7 @@ impl EngineContext {
             return;
         };
 
-        self.cancel_low_priority_job();
+        self.cancel_low_priority_job_except(None);
         self.enqueue(WorkItem::Html {
             key,
             path: entry.path.clone(),
@@ -1303,7 +1377,7 @@ impl EngineContext {
             self.low_queue.clear();
             self.batch_total = 0;
             self.batch_done = 0;
-            self.cancel_low_priority_job();
+            self.cancel_low_priority_job_except(None);
             self.publish_batch_progress();
         }
     }
@@ -1389,6 +1463,10 @@ impl EngineContext {
                     }
                 }
             }
+            InternalEvent::WakeScheduler => {
+                self.backlog_wake_scheduled = false;
+                self.maybe_spawn_next_job();
+            }
         }
     }
 
@@ -1404,8 +1482,11 @@ impl EngineContext {
         result: mistlog_core::Result<CompactReport>,
     ) {
         self.active_job = None;
-        if priority == JobPriority::Low && self.batch_total > 0 {
-            self.batch_done = self.batch_done.saturating_add(1);
+        if priority == JobPriority::Low {
+            if self.batch_total > 0 && !matches!(result, Err(MistLogError::Cancelled)) {
+                self.batch_done = self.batch_done.saturating_add(1);
+            }
+            self.backlog_ready_at = Some(Instant::now() + BACKLOG_PACE_DELAY);
         }
 
         match result {
@@ -1586,6 +1667,8 @@ async fn run_engine(
         high_queue: VecDeque::new(),
         low_queue: VecDeque::new(),
         active_job: None,
+        backlog_ready_at: Some(Instant::now() + BACKLOG_STARTUP_DELAY),
+        backlog_wake_scheduled: false,
         batch_total: 0,
         batch_done: 0,
         snapshot,
