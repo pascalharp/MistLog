@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use mistlog_core::{
-    AppConfig, ArchiveEntry, ArchiveIndex, CacheKey, CompactReport, EiManager, EiReleaseInfo,
-    EiRunner, EiRuntimeStatus, HtmlCache, LogEntry, LogParser, LogWatcher, LogWatcherConfig,
-    MistLogError, ReportCache, ResolvedLogDir, WatcherEvent, open_in_shell,
-    parse_and_normalize_file, resolve_logs_dir,
+    AppConfig, ArchiveEntry, CacheKey, CompactReport, EiManager, EiReleaseInfo, EiRunner,
+    EiRuntimeStatus, LogEntry, LogParser, LogWatcher, LogWatcherConfig, MistLogError,
+    ResolvedLogDir, StoreHandle, StoreLimits, StoreSnapshot, StoreWorker, WatcherEvent,
+    open_in_shell, parse_and_normalize_file, resolve_logs_dir,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
@@ -222,10 +222,12 @@ enum InternalEvent {
         auto_select: bool,
         auto_html: bool,
         log_path: PathBuf,
+        snapshot: Option<StoreSnapshot>,
         result: Box<mistlog_core::Result<CompactReport>>,
     },
     HtmlFinished {
         open_after: bool,
+        snapshot: Option<StoreSnapshot>,
         result: mistlog_core::Result<PathBuf>,
     },
     EiReleaseChecked(mistlog_core::Result<EiReleaseInfo>),
@@ -245,9 +247,8 @@ struct EngineContext {
     game_dir: Option<PathBuf>,
     config: AppConfig,
     resolved_logs_dir: Option<ResolvedLogDir>,
-    archive: Arc<Mutex<ArchiveIndex>>,
-    report_cache: Arc<Mutex<Option<ReportCache>>>,
-    html_cache: Arc<Mutex<Option<HtmlCache>>>,
+    store: Option<StoreWorker>,
+    entries: Vec<ArchiveEntry>,
     ei_manager: Option<Arc<EiManager>>,
     ei_status: Option<EiRuntimeStatus>,
     ei_latest_release: Option<EiReleaseInfo>,
@@ -286,6 +287,7 @@ fn is_newer_tag(installed: Option<&str>, latest_tag: &str) -> bool {
 fn log_entry_from_archive(entry: &ArchiveEntry) -> LogEntry {
     LogEntry {
         path: entry.path.clone(),
+        rel_path: entry.rel_path.clone(),
         boss_folder: entry.boss_folder.clone(),
         timestamp: entry.timestamp,
         modified_unix_secs: entry.modified_unix_secs,
@@ -300,10 +302,6 @@ fn format_archive_label(entry: &ArchiveEntry) -> String {
     } else {
         entry.boss_name.clone()
     }
-}
-
-fn archive_stats(entries: &[ArchiveEntry]) -> u64 {
-    entries.iter().map(|entry| entry.size_bytes).sum()
 }
 
 fn ei_executable_from_status(status: Option<&EiRuntimeStatus>) -> Option<PathBuf> {
@@ -326,30 +324,69 @@ fn ei_installed_version(
 }
 
 impl EngineContext {
-    fn publish_archive_and_caches(&self) {
-        let (entries, total_bytes) = {
-            let archive = lock_unpoisoned(&self.archive);
-            let vec = archive.entries().to_vec();
-            let bytes = archive_stats(&vec);
-            (Arc::new(vec), bytes)
-        };
-        let report_count = lock_unpoisoned(&self.report_cache)
-            .as_ref()
-            .map_or(0, |c| c.list_entries().len());
-        let (html_count, html_bytes, html_paths) = lock_unpoisoned(&self.html_cache)
-            .as_ref()
-            .map_or((0, 0, HashMap::new()), |c| {
-                (c.len(), c.total_bytes(), c.cached_paths())
-            });
-        let html_paths = Arc::new(html_paths);
+    fn store_handle(&self) -> Option<StoreHandle> {
+        self.store.as_ref().map(StoreWorker::handle)
+    }
 
-        update_snapshot(&self.snapshot, |snap| {
-            snap.archive_entries = entries;
-            snap.total_archive_bytes = total_bytes;
-            snap.report_cache_count = report_count;
-            snap.html_cache_count = html_count;
-            snap.html_cache_bytes = html_bytes;
-            snap.html_cached_paths = html_paths;
+    async fn run_initial_rescan(&mut self, initial_error: Option<String>) -> Option<String> {
+        let mut scan_error = initial_error;
+        if let Some(handle) = self.store_handle() {
+            let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
+            match handle
+                .call(move |store| {
+                    if let Some(dir) = logs_dir.as_deref() {
+                        let stats = store.rescan(dir)?;
+                        tracing::info!(
+                            logs_dir = %dir.display(),
+                            total = stats.total_entries,
+                            new = stats.indexed_new,
+                            reused = stats.reused_cached,
+                            pruned = stats.pruned_missing,
+                            "initial archive scan complete"
+                        );
+                    }
+                    store.snapshot(logs_dir.as_deref())
+                })
+                .await
+            {
+                Ok(snap) => self.apply_store_snapshot(snap),
+                Err(err) => {
+                    tracing::warn!(error = %err, "initial archive scan failed");
+                    scan_error = Some(err.to_string());
+                }
+            }
+        }
+        scan_error
+    }
+
+    async fn probe_startup_ei(&mut self) {
+        let Some(manager) = self.ei_manager.clone() else {
+            return;
+        };
+        let status = manager.probe_health(&self.config).await;
+        tracing::info!(?status, "probed GW2EICLI runtime health");
+        let is_ready = matches!(status, EiRuntimeStatus::Ready { .. });
+        self.ei_status = Some(status.clone());
+        update_snapshot(&self.snapshot, |snap| snap.ei_status = Some(status));
+        if is_ready {
+            self.maybe_enqueue_idle_backlog();
+        }
+        self.spawn_ei_update_check();
+    }
+
+    fn apply_store_snapshot(&mut self, snap: StoreSnapshot) {
+        self.entries = snap.entries;
+        let entries = Arc::new(self.entries.clone());
+        let html_paths = Arc::new(snap.html_cached_paths);
+        let stats = snap.stats;
+
+        update_snapshot(&self.snapshot, |ui| {
+            ui.archive_entries = entries;
+            ui.total_archive_bytes = stats.total_archive_bytes;
+            ui.report_cache_count = stats.report_cache_count;
+            ui.html_cache_count = stats.html_cache_count;
+            ui.html_cache_bytes = stats.html_cache_bytes;
+            ui.html_cached_paths = html_paths;
         });
     }
 
@@ -404,35 +441,29 @@ impl EngineContext {
         let Some(logs_dir) = self.resolved_logs_dir.as_ref().map(|r| r.path.clone()) else {
             return;
         };
-        let archive = Arc::clone(&self.archive);
-        let report_cache = Arc::clone(&self.report_cache);
+        let Some(handle) = self.store_handle() else {
+            return;
+        };
+        let known_keys: HashSet<CacheKey> = self.entries.iter().map(|e| e.key.clone()).collect();
 
-        let res = tokio::task::spawn_blocking(move || {
-            let mut archive = lock_unpoisoned(&archive);
-            let known_keys: HashSet<CacheKey> =
-                archive.entries().iter().map(|e| e.key.clone()).collect();
-            let stats = archive.rescan(&logs_dir)?;
-            let newest_new = if auto_parse_new && stats.indexed_new > 0 {
-                archive
-                    .entries()
-                    .iter()
-                    .find(|entry| !known_keys.contains(&entry.key))
-                    .cloned()
-            } else {
-                None
-            };
-            if let Some(cache) = lock_unpoisoned(&report_cache).as_ref() {
-                let _ = archive.sync_from_report_cache(cache);
-            }
-            if let Err(err) = archive.save() {
-                tracing::warn!(error = %err, "failed to persist archive_index.bin");
-            }
-            Ok::<_, MistLogError>((stats, newest_new))
-        })
-        .await;
+        let res = handle
+            .call(move |store| {
+                let stats = store.rescan(&logs_dir)?;
+                let snap = store.snapshot(Some(&logs_dir))?;
+                Ok((stats, snap))
+            })
+            .await;
 
         match res {
-            Ok(Ok((stats, newest_new))) => {
+            Ok((stats, snap)) => {
+                let newest_new = if auto_parse_new && stats.indexed_new > 0 {
+                    snap.entries
+                        .iter()
+                        .find(|entry| !known_keys.contains(&entry.key))
+                        .cloned()
+                } else {
+                    None
+                };
                 tracing::info!(
                     total = stats.total_entries,
                     new = stats.indexed_new,
@@ -440,21 +471,18 @@ impl EngineContext {
                     pruned = stats.pruned_missing,
                     "archive rescan completed"
                 );
-                update_snapshot(&self.snapshot, |snap| snap.logs_error = None);
-                self.publish_archive_and_caches();
+                update_snapshot(&self.snapshot, |ui| ui.logs_error = None);
+                self.apply_store_snapshot(snap);
                 if let Some(entry) = newest_new {
                     self.maybe_auto_enqueue(&entry);
                 }
                 self.maybe_enqueue_idle_backlog();
             }
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "archive rescan failed");
-                update_snapshot(&self.snapshot, |snap| {
-                    snap.logs_error = Some(err.to_string());
-                });
-            }
             Err(err) => {
-                tracing::error!(error = %err, "archive rescan worker panicked");
+                tracing::warn!(error = %err, "archive rescan failed");
+                update_snapshot(&self.snapshot, |ui| {
+                    ui.logs_error = Some(err.to_string());
+                });
             }
         }
     }
@@ -463,36 +491,35 @@ impl EngineContext {
         let Some(logs_dir) = self.resolved_logs_dir.as_ref().map(|r| r.path.clone()) else {
             return;
         };
-        let archive = Arc::clone(&self.archive);
-        let res = tokio::task::spawn_blocking(move || {
-            let mut archive = lock_unpoisoned(&archive);
-            let indexed = archive.index_single_file(&logs_dir, &path)?;
-            if indexed.is_some()
-                && let Err(err) = archive.save()
-            {
-                tracing::warn!(error = %err, "failed to persist archive_index.bin");
-            }
-            Ok::<_, MistLogError>(indexed)
-        })
-        .await;
+        let Some(handle) = self.store_handle() else {
+            return;
+        };
+        let res = handle
+            .call(move |store| {
+                let indexed = store.index_single_file(&logs_dir, &path)?;
+                let snap = if indexed.is_some() {
+                    Some(store.snapshot(Some(&logs_dir))?)
+                } else {
+                    None
+                };
+                Ok((indexed, snap))
+            })
+            .await;
 
         match res {
-            Ok(Ok(Some(entry))) => {
+            Ok((Some(entry), Some(snap))) => {
                 tracing::info!(
                     boss = %entry.boss_name,
                     category = %entry.category,
                     size_bytes = entry.size_bytes,
                     "indexed new ArcDPS log"
                 );
-                self.publish_archive_and_caches();
+                self.apply_store_snapshot(snap);
                 self.maybe_auto_enqueue(&entry);
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "failed to index arriving combat log");
-            }
+            Ok((Some(_), None) | (None, _)) => {}
             Err(err) => {
-                tracing::error!(error = %err, "single-file index worker panicked");
+                tracing::warn!(error = %err, "failed to index arriving combat log");
             }
         }
     }
@@ -540,8 +567,8 @@ impl EngineContext {
             self.config.max_backlog_parse_count
         };
 
-        let candidates: Vec<CacheKey> = lock_unpoisoned(&self.archive)
-            .entries()
+        let candidates: Vec<CacheKey> = self
+            .entries
             .iter()
             .filter(|entry| {
                 entry.outcome.is_none()
@@ -692,45 +719,41 @@ impl EngineContext {
             snap.parse_in_progress = Some(label);
             snap.parse_error = None;
         });
-        let report_cache = Arc::clone(&self.report_cache);
-        let archive = Arc::clone(&self.archive);
+        let store_handle = self.store_handle();
+        let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
         let log_path = entry.path.clone();
 
         tokio::spawn(async move {
             let runner = EiRunner::new(executable, work_dir, memory_limit_mb);
             let raw_res = runner.parse_to_raw_json(&log_path, task_cancel).await;
+            let mut snapshot = None;
             let result = match raw_res {
                 Ok(raw) => {
-                    let parse_key = key.clone();
                     let parse_res = tokio::task::spawn_blocking(move || {
                         let report = parse_and_normalize_file(&raw.json_path)?;
                         drop(raw);
-                        if let Some(cache) = lock_unpoisoned(&report_cache).as_mut()
-                            && let Err(err) = cache.put(&parse_key, &entry, &report)
-                        {
-                            tracing::warn!(error = %err, "failed to write report cache");
-                        }
-                        {
-                            let mut arch = lock_unpoisoned(&archive);
-                            let _ = arch.record_outcome(&parse_key, &report);
-                            if let Err(err) = arch.save() {
-                                tracing::warn!(error = %err, "failed to save archive index");
-                            }
-                        }
-                        Ok::<_, MistLogError>((parse_key, report))
+                        Ok::<_, MistLogError>(report)
                     })
                     .await;
                     match parse_res {
-                        Ok(Ok((k, r))) => {
-                            let _ = tx.send(InternalEvent::ParseFinished {
-                                key: k,
-                                priority,
-                                auto_select,
-                                auto_html,
-                                log_path,
-                                result: Box::new(Ok(r)),
-                            });
-                            return;
+                        Ok(Ok(report)) => {
+                            if let Some(handle) = store_handle {
+                                let report_for_db = report.clone();
+                                let entry_for_db = entry;
+                                match handle
+                                    .call(move |store| {
+                                        let _ = store.put_report(&entry_for_db, &report_for_db)?;
+                                        store.snapshot(logs_dir.as_deref())
+                                    })
+                                    .await
+                                {
+                                    Ok(snap) => snapshot = Some(snap),
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "failed to persist report in mistlog.db");
+                                    }
+                                }
+                            }
+                            Ok(report)
                         }
                         Ok(Err(err)) => Err(err),
                         Err(err) => Err(MistLogError::TaskJoin(err.to_string())),
@@ -745,6 +768,7 @@ impl EngineContext {
                 auto_select,
                 auto_html,
                 log_path,
+                snapshot,
                 result: Box::new(result),
             });
         });
@@ -767,15 +791,16 @@ impl EngineContext {
             snap.html_generating = true;
             snap.html_generating_key = Some(html_key);
         });
-        let html_cache = Arc::clone(&self.html_cache);
+        let store_handle = self.store_handle();
+        let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
         let parse_combat_replay = self.config.parse_combat_replay_html;
         let use_external_scripts = self.config.html_external_scripts;
         let cache_root = self.addon_dir.join("cache");
         let html_out_dir = cache_root.join("html_tmp");
         let scripts_dir = use_external_scripts.then(|| {
-            lock_unpoisoned(&html_cache).as_ref().map_or_else(
+            store_handle.as_ref().map_or_else(
                 || cache_root.join("html").join("scripts"),
-                |cache| cache.scripts_dir().to_path_buf(),
+                |handle| handle.scripts_dir().to_path_buf(),
             )
         });
 
@@ -790,25 +815,35 @@ impl EngineContext {
                     task_cancel,
                 )
                 .await;
+            let mut snapshot = None;
             let result = match gen_res {
                 Ok(generated_path) => {
-                    let store_res = tokio::task::spawn_blocking(move || {
-                        let stored = if let Some(cache) = lock_unpoisoned(&html_cache).as_mut() {
-                            cache.put_file(&key, &generated_path)?
-                        } else {
-                            generated_path
-                        };
-                        Ok::<_, MistLogError>(stored)
-                    })
-                    .await;
-                    match store_res {
-                        Ok(inner) => inner,
-                        Err(err) => Err(MistLogError::TaskJoin(err.to_string())),
+                    if let Some(handle) = store_handle {
+                        match handle
+                            .call(move |store| {
+                                let stored = store.put_html_file(&key, &generated_path)?;
+                                let snap = store.snapshot(logs_dir.as_deref())?;
+                                Ok((stored, snap))
+                            })
+                            .await
+                        {
+                            Ok((stored, snap)) => {
+                                snapshot = Some(snap);
+                                Ok(stored)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(generated_path)
                     }
                 }
                 Err(err) => Err(err),
             };
-            let _ = tx.send(InternalEvent::HtmlFinished { open_after, result });
+            let _ = tx.send(InternalEvent::HtmlFinished {
+                open_after,
+                snapshot,
+                result,
+            });
         });
     }
 
@@ -852,28 +887,38 @@ impl EngineContext {
                 self.handle_apply_config(new_cfg).await;
             }
             EngineCommand::ClearReportCache => {
-                let rc = Arc::clone(&self.report_cache);
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(cache) = lock_unpoisoned(&rc).as_mut()
-                        && let Err(err) = cache.clear()
+                if let Some(handle) = self.store_handle() {
+                    let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
+                    match handle
+                        .call(move |store| {
+                            store.clear_reports()?;
+                            store.snapshot(logs_dir.as_deref())
+                        })
+                        .await
                     {
-                        tracing::warn!(error = %err, "failed to clear report cache");
+                        Ok(snap) => self.apply_store_snapshot(snap),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to clear report cache");
+                        }
                     }
-                })
-                .await;
-                self.publish_archive_and_caches();
+                }
             }
             EngineCommand::ClearHtmlCache => {
-                let hc = Arc::clone(&self.html_cache);
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(cache) = lock_unpoisoned(&hc).as_mut()
-                        && let Err(err) = cache.clear()
+                if let Some(handle) = self.store_handle() {
+                    let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
+                    match handle
+                        .call(move |store| {
+                            store.clear_html()?;
+                            store.snapshot(logs_dir.as_deref())
+                        })
+                        .await
                     {
-                        tracing::warn!(error = %err, "failed to clear HTML cache");
+                        Ok(snap) => self.apply_store_snapshot(snap),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to clear HTML cache");
+                        }
                     }
-                })
-                .await;
-                self.publish_archive_and_caches();
+                }
             }
         }
     }
@@ -889,16 +934,16 @@ impl EngineContext {
             snap.delete_error = None;
         });
 
-        let rc = Arc::clone(&self.report_cache);
-        let lookup_key = key.clone();
-        let cached = tokio::task::spawn_blocking(move || {
-            lock_unpoisoned(&rc)
-                .as_mut()
-                .and_then(|cache| cache.get(&lookup_key).ok().flatten())
-        })
-        .await
-        .ok()
-        .flatten();
+        let cached = if let Some(handle) = self.store_handle() {
+            let lookup_key = key.clone();
+            handle
+                .call(move |store| store.get_report(&lookup_key))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
 
         if let Some(report) = cached {
             update_snapshot(&self.snapshot, |snap| {
@@ -927,26 +972,27 @@ impl EngineContext {
             return;
         };
 
-        let archive = Arc::clone(&self.archive);
-        let rc = Arc::clone(&self.report_cache);
-        let hc = Arc::clone(&self.html_cache);
+        let Some(handle) = self.store_handle() else {
+            update_snapshot(&self.snapshot, |snap| {
+                snap.delete_error = Some("Database worker is unavailable.".to_owned());
+            });
+            return;
+        };
         let del_key = key.clone();
-
-        let res = tokio::task::spawn_blocking(move || {
-            let mut arch = lock_unpoisoned(&archive);
-            let mut report_guard = lock_unpoisoned(&rc);
-            let mut html_guard = lock_unpoisoned(&hc);
-            arch.delete_single_entry(
-                &logs_dir,
-                &del_key,
-                report_guard.as_mut(),
-                html_guard.as_mut(),
-            )
-        })
-        .await;
+        let res = handle
+            .call(move |store| {
+                let report = store.delete_single_entry(&logs_dir, &del_key)?;
+                let snap = if report.deleted_count > 0 {
+                    Some(store.snapshot(Some(&logs_dir))?)
+                } else {
+                    None
+                };
+                Ok((report, snap))
+            })
+            .await;
 
         match res {
-            Ok(Ok(report)) => {
+            Ok((report, maybe_snap)) => {
                 if report.deleted_count > 0 {
                     update_snapshot(&self.snapshot, |snap| {
                         if snap.active_key.as_ref() == Some(&key) {
@@ -955,21 +1001,20 @@ impl EngineContext {
                         }
                         snap.delete_error = report.failed.first().map(|f| f.reason.clone());
                     });
-                    self.publish_archive_and_caches();
+                    if let Some(snap) = maybe_snap {
+                        self.apply_store_snapshot(snap);
+                    }
                 } else if let Some(first_err) = report.failed.first() {
                     update_snapshot(&self.snapshot, |snap| {
                         snap.delete_error = Some(first_err.reason.clone());
                     });
                 }
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 tracing::warn!(error = %err, "single log delete failed");
                 update_snapshot(&self.snapshot, |snap| {
                     snap.delete_error = Some(err.to_string());
                 });
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "single log delete worker panicked");
             }
         }
     }
@@ -1006,8 +1051,7 @@ impl EngineContext {
         auto_select: bool,
         auto_html: bool,
     ) {
-        let entry_opt = lock_unpoisoned(&self.archive).get(&key).cloned();
-        let Some(entry) = entry_opt else {
+        let Some(entry) = self.entries.iter().find(|entry| entry.key == key).cloned() else {
             return;
         };
 
@@ -1038,16 +1082,16 @@ impl EngineContext {
     }
 
     async fn handle_generate_html(&mut self, key: CacheKey, open_after: bool) {
-        let hc = Arc::clone(&self.html_cache);
-        let lookup_key = key.clone();
-        let cached_path = tokio::task::spawn_blocking(move || {
-            lock_unpoisoned(&hc)
-                .as_mut()
-                .and_then(|cache| cache.get(&lookup_key).ok().flatten())
-        })
-        .await
-        .ok()
-        .flatten();
+        let cached_path = if let Some(handle) = self.store_handle() {
+            let lookup_key = key.clone();
+            handle
+                .call(move |store| store.get_html_path(&lookup_key))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
 
         if let Some(path) = cached_path {
             if open_after && let Err(err) = open_in_shell(&path.to_string_lossy()) {
@@ -1059,8 +1103,7 @@ impl EngineContext {
             return;
         }
 
-        let entry_opt = lock_unpoisoned(&self.archive).get(&key).cloned();
-        let Some(entry) = entry_opt else {
+        let Some(entry) = self.entries.iter().find(|entry| entry.key == key).cloned() else {
             return;
         };
 
@@ -1087,7 +1130,7 @@ impl EngineContext {
             if self.is_key_queued_or_active(&key, false) {
                 continue;
             }
-            let entry_opt = lock_unpoisoned(&self.archive).get(&key).cloned();
+            let entry_opt = self.entries.iter().find(|entry| entry.key == key).cloned();
             if let Some(entry) = entry_opt {
                 self.enqueue(WorkItem::Parse {
                     key,
@@ -1187,32 +1230,21 @@ impl EngineContext {
             snap.config_revision = snap.config_revision.saturating_add(1);
         });
 
-        if report_cache_changed {
-            let cache_dir = self.addon_dir.join("cache");
-            let max_entries = self.config.cache_max_entries;
-            let max_mb = self.config.cache_max_mb;
-            let rc = Arc::clone(&self.report_cache);
-            let _ = tokio::task::spawn_blocking(move || {
-                match ReportCache::open(cache_dir, max_entries, max_mb) {
-                    Ok(cache) => *lock_unpoisoned(&rc) = Some(cache),
-                    Err(err) => tracing::warn!(error = %err, "failed to reopen report cache"),
-                }
-            })
-            .await;
-            self.publish_archive_and_caches();
-        }
-
-        if html_cache_changed {
-            let cache_dir = self.addon_dir.join("cache");
-            let max_mb = self.config.html_cache_max_mb;
-            let hc = Arc::clone(&self.html_cache);
-            let _ =
-                tokio::task::spawn_blocking(move || match HtmlCache::open(&cache_dir, max_mb) {
-                    Ok(cache) => *lock_unpoisoned(&hc) = Some(cache),
-                    Err(err) => tracing::warn!(error = %err, "failed to reopen HTML cache"),
+        if (report_cache_changed || html_cache_changed)
+            && let Some(handle) = self.store_handle()
+        {
+            let limits = StoreLimits::from_config(&self.config);
+            let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
+            match handle
+                .call(move |store| {
+                    store.update_limits(limits)?;
+                    store.snapshot(logs_dir.as_deref())
                 })
-                .await;
-            self.publish_archive_and_caches();
+                .await
+            {
+                Ok(snap) => self.apply_store_snapshot(snap),
+                Err(err) => tracing::warn!(error = %err, "failed to apply store cache limits"),
+            }
         }
 
         if logs_dir_changed {
@@ -1284,6 +1316,7 @@ impl EngineContext {
                 auto_select,
                 auto_html,
                 log_path,
+                snapshot,
                 result,
             } => {
                 self.handle_parse_finished(
@@ -1292,11 +1325,16 @@ impl EngineContext {
                     auto_select,
                     auto_html,
                     log_path,
+                    snapshot,
                     *result,
                 );
             }
-            InternalEvent::HtmlFinished { open_after, result } => {
-                self.handle_html_finished(open_after, result);
+            InternalEvent::HtmlFinished {
+                open_after,
+                snapshot,
+                result,
+            } => {
+                self.handle_html_finished(open_after, snapshot, result);
             }
             InternalEvent::EiReleaseChecked(res) => match res {
                 Ok(release) => {
@@ -1354,6 +1392,7 @@ impl EngineContext {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_parse_finished(
         &mut self,
         key: CacheKey,
@@ -1361,6 +1400,7 @@ impl EngineContext {
         auto_select: bool,
         auto_html: bool,
         log_path: PathBuf,
+        snapshot: Option<StoreSnapshot>,
         result: mistlog_core::Result<CompactReport>,
     ) {
         self.active_job = None;
@@ -1380,7 +1420,9 @@ impl EngineContext {
                         snap.active_report = Some(Arc::clone(&report_arc));
                     }
                 });
-                self.publish_archive_and_caches();
+                if let Some(snap) = snapshot {
+                    self.apply_store_snapshot(snap);
+                }
                 if auto_html {
                     self.enqueue(WorkItem::Html {
                         key,
@@ -1409,7 +1451,12 @@ impl EngineContext {
         self.maybe_spawn_next_job();
     }
 
-    fn handle_html_finished(&mut self, open_after: bool, result: mistlog_core::Result<PathBuf>) {
+    fn handle_html_finished(
+        &mut self,
+        open_after: bool,
+        snapshot: Option<StoreSnapshot>,
+        result: mistlog_core::Result<PathBuf>,
+    ) {
         self.active_job = None;
         update_snapshot(&self.snapshot, |snap| {
             snap.html_generating = false;
@@ -1417,7 +1464,9 @@ impl EngineContext {
         });
         match result {
             Ok(path) => {
-                self.publish_archive_and_caches();
+                if let Some(snap) = snapshot {
+                    self.apply_store_snapshot(snap);
+                }
                 if open_after && let Err(err) = open_in_shell(&path.to_string_lossy()) {
                     tracing::warn!(error = %err, "failed to open generated HTML");
                     update_snapshot(&self.snapshot, |snap| {
@@ -1441,9 +1490,7 @@ struct InitBundle {
     config: AppConfig,
     resolved_logs_dir: Option<ResolvedLogDir>,
     scan_error: Option<String>,
-    archive: ArchiveIndex,
-    report_cache: Option<ReportCache>,
-    html_cache: Option<HtmlCache>,
+    store: Option<StoreWorker>,
 }
 
 fn initialize_engine_state(
@@ -1466,56 +1513,22 @@ fn initialize_engine_state(
         }
     };
 
-    let index_path = addon_dir.join("archive_index.bin");
-    let mut archive = ArchiveIndex::open(index_path.clone()).unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "failed to open archive_index.bin, starting empty");
-        ArchiveIndex::empty(index_path)
-    });
-
+    let db_path = addon_dir.join("mistlog.db");
     let cache_dir = addon_dir.join("cache");
-    let report_cache = ReportCache::open(
-        cache_dir.clone(),
-        config.cache_max_entries,
-        config.cache_max_mb,
-    )
-    .map_err(|err| tracing::warn!(error = %err, "failed to open report cache"))
-    .ok();
-    let html_cache = HtmlCache::open(&cache_dir, config.html_cache_max_mb)
-        .map_err(|err| tracing::warn!(error = %err, "failed to open HTML cache"))
-        .ok();
-
-    let mut scan_error = logs_error;
-    if let Some(dir) = resolved_logs_dir.as_ref() {
-        match archive.rescan(&dir.path) {
-            Ok(stats) => {
-                tracing::info!(
-                    logs_dir = %dir.path.display(),
-                    total = stats.total_entries,
-                    new = stats.indexed_new,
-                    reused = stats.reused_cached,
-                    "initial archive scan complete"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "initial archive scan failed");
-                scan_error = Some(err.to_string());
-            }
+    let limits = StoreLimits::from_config(&config);
+    let store = match StoreWorker::open(db_path, cache_dir, limits) {
+        Ok(worker) => Some(worker),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to open SQLite MistLogStore");
+            None
         }
-    }
-    if let Some(cache) = report_cache.as_ref() {
-        let _ = archive.sync_from_report_cache(cache);
-    }
-    if let Err(err) = archive.save() {
-        tracing::warn!(error = %err, "failed to save initial archive_index.bin");
-    }
+    };
 
     InitBundle {
         config,
         resolved_logs_dir,
-        scan_error,
-        archive,
-        report_cache,
-        html_cache,
+        scan_error: logs_error,
+        store,
     }
 }
 
@@ -1533,7 +1546,7 @@ async fn run_engine(
     })
     .await;
 
-    let bundle = match init {
+    let mut bundle = match init {
         Ok(values) => values,
         Err(err) => {
             tracing::error!(error = %err, "startup engine initialization panicked");
@@ -1542,6 +1555,9 @@ async fn run_engine(
     };
 
     if cancel.is_cancelled() {
+        if let Some(mut worker) = bundle.store.take() {
+            let _ = tokio::task::spawn_blocking(move || worker.shutdown()).await;
+        }
         return;
     }
 
@@ -1559,9 +1575,8 @@ async fn run_engine(
         game_dir,
         config: bundle.config,
         resolved_logs_dir: bundle.resolved_logs_dir,
-        archive: Arc::new(Mutex::new(bundle.archive)),
-        report_cache: Arc::new(Mutex::new(bundle.report_cache)),
-        html_cache: Arc::new(Mutex::new(bundle.html_cache)),
+        store: bundle.store,
+        entries: Vec::new(),
         ei_manager,
         ei_status: None,
         ei_latest_release: None,
@@ -1578,9 +1593,10 @@ async fn run_engine(
         root_cancel: cancel.clone(),
     };
 
+    let scan_error = ctx.run_initial_rescan(bundle.scan_error).await;
+
     let cfg_for_snap = ctx.config.clone();
     let logs_for_snap = ctx.resolved_logs_dir.clone();
-    let scan_error = bundle.scan_error;
     update_snapshot(&ctx.snapshot, |snap| {
         snap.config = cfg_for_snap;
         snap.config_revision = 1;
@@ -1588,20 +1604,8 @@ async fn run_engine(
         snap.logs_error = scan_error;
         snap.startup_complete = true;
     });
-    ctx.publish_archive_and_caches();
 
-    if let Some(manager) = ctx.ei_manager.clone() {
-        let status = manager.probe_health(&ctx.config).await;
-        tracing::info!(?status, "probed GW2EICLI runtime health");
-        let is_ready = matches!(status, EiRuntimeStatus::Ready { .. });
-        ctx.ei_status = Some(status.clone());
-        update_snapshot(&ctx.snapshot, |snap| snap.ei_status = Some(status));
-        if is_ready {
-            ctx.maybe_enqueue_idle_backlog();
-        }
-        ctx.spawn_ei_update_check();
-    }
-
+    ctx.probe_startup_ei().await;
     ctx.restart_watcher();
 
     loop {
@@ -1630,6 +1634,10 @@ async fn run_engine(
                 }
             }
         }
+    }
+
+    if let Some(mut worker) = ctx.store.take() {
+        let _ = tokio::task::spawn_blocking(move || worker.shutdown()).await;
     }
 }
 
