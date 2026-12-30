@@ -1,14 +1,12 @@
 use crate::error::{MistLogError, Result};
 
-/// Opens a URL or local file path with the operating system's default handler.
-///
-/// Uses Win32 `ShellExecuteW` on Windows (`SW_SHOWNORMAL`) and `open` / `xdg-open` on macOS/Linux.
+/// Opens a URL or local file path with Windows' default handler via `ShellExecuteW`
+/// (`SW_SHOWNORMAL`).
 ///
 /// # Errors
 ///
-/// Returns [`MistLogError::Config`] if `target` is empty or contains a NUL byte, or if the
-/// platform shell refuses to open `target`. Returns [`MistLogError::IoPath`] if spawning the
-/// platform opener fails on non-Windows targets.
+/// Returns [`MistLogError::Config`] if `target` is empty or contains a NUL byte, or if
+/// `ShellExecuteW` refuses to open `target`.
 pub fn open_in_shell(target: &str) -> Result<()> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -25,7 +23,6 @@ pub fn open_in_shell(target: &str) -> Result<()> {
     open_in_shell_impl(trimmed)
 }
 
-#[cfg(windows)]
 fn open_in_shell_impl(target: &str) -> Result<()> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -52,27 +49,6 @@ fn open_in_shell_impl(target: &str) -> Result<()> {
             "ShellExecuteW failed with code {code} for '{target}'"
         )));
     }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn open_in_shell_impl(target: &str) -> Result<()> {
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-
-    Command::new(opener)
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| MistLogError::io_path(Path::new(target), err))?;
     Ok(())
 }
 

@@ -327,21 +327,8 @@ impl EiManager {
 }
 
 fn classify_spawn_error(executable: &Path, err: &io::Error) -> EiRuntimeStatus {
-    let is_missing_dotnet_host = !cfg!(windows)
-        && err.kind() == io::ErrorKind::NotFound
-        && executable
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-
-    if is_missing_dotnet_host {
-        EiRuntimeStatus::DotNetMissing {
-            details: format!("dotnet host not found for {}: {err}", executable.display()),
-            install_hint: DOTNET_INSTALL_HINT.to_owned(),
-        }
-    } else {
-        EiRuntimeStatus::LaunchFailed {
-            details: format!("failed to execute {}: {err}", executable.display()),
-        }
+    EiRuntimeStatus::LaunchFailed {
+        details: format!("failed to execute {}: {err}", executable.display()),
     }
 }
 
@@ -354,36 +341,13 @@ fn looks_like_missing_dotnet(text: &str) -> bool {
 }
 
 pub(crate) fn default_executable_path(ei_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        ei_dir.join(crate::constants::EI_WINDOWS_EXE)
-    }
-    #[cfg(not(windows))]
-    {
-        ei_dir.join(crate::constants::EI_DOTNET_DLL)
-    }
+    ei_dir.join(crate::constants::EI_WINDOWS_EXE)
 }
 
 pub(crate) fn build_invocation_command(executable: &Path) -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new(executable);
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let is_dll = executable
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-        if is_dll {
-            let mut cmd = Command::new("dotnet");
-            cmd.arg(executable);
-            cmd
-        } else {
-            Command::new(executable)
-        }
-    }
+    let mut cmd = Command::new(executable);
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
 }
 
 fn bytes_to_lower_hex(bytes: &[u8]) -> String {
@@ -487,13 +451,10 @@ mod tests {
     }
 
     #[test]
-    fn default_binary_name_matches_target_os() {
+    fn default_binary_name_uses_windows_exe() {
         let base = PathBuf::from("/tmp/ei");
         let resolved = default_executable_path(&base);
-        #[cfg(windows)]
         assert_eq!(resolved, base.join(crate::constants::EI_WINDOWS_EXE));
-        #[cfg(not(windows))]
-        assert_eq!(resolved, base.join(crate::constants::EI_DOTNET_DLL));
     }
 
     #[cfg(unix)]

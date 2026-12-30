@@ -137,7 +137,6 @@ fn resolve_arcdps_subdir(base: PathBuf) -> PathBuf {
     if nested.is_dir() { nested } else { base }
 }
 
-#[cfg(windows)]
 fn default_documents_dir() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -178,11 +177,6 @@ fn default_documents_dir() -> Option<PathBuf> {
         let slice = std::slice::from_raw_parts(guard.0, len);
         Some(PathBuf::from(OsString::from_wide(slice)))
     }
-}
-
-#[cfg(not(windows))]
-fn default_documents_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"))
 }
 
 #[cfg(test)]

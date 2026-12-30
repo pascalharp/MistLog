@@ -7,7 +7,6 @@ pub const REPO_URL: &str = "https://github.com/pascalharp/MistLog";
 pub const EI_REPO: &str = "baaron4/GW2-Elite-Insights-Parser";
 pub const EI_ASSET_NAME: &str = "GW2EICLI.zip";
 pub const EI_WINDOWS_EXE: &str = "GuildWars2EliteInsights-CLI.exe";
-pub const EI_DOTNET_DLL: &str = "GuildWars2EliteInsights-CLI.dll";
 pub const EI_VERSION_FILE: &str = "version.txt";
 pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const USER_AGENT: &str = concat!(

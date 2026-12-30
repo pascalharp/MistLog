@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 
-use mistlog_core::constants::{EI_DOTNET_DLL, EI_VERSION_FILE, EI_WINDOWS_EXE};
+use mistlog_core::constants::{EI_VERSION_FILE, EI_WINDOWS_EXE};
 use mistlog_core::{AppConfig, EiManager, EiReleaseInfo, MistLogError};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -49,8 +49,7 @@ fn no_proxy_manager(
 #[tokio::test]
 async fn checks_latest_release_verifies_sha256_and_extracts_atomically() {
     let server = MockServer::start().await;
-    let zip_bytes =
-        build_zip(&[(EI_WINDOWS_EXE, b"fake-exe"), (EI_DOTNET_DLL, b"fake-dll")]).unwrap();
+    let zip_bytes = build_zip(&[(EI_WINDOWS_EXE, b"fake-exe")]).unwrap();
     let digest = sha256_hex(&zip_bytes);
 
     let release_json = serde_json::json!({
@@ -108,7 +107,7 @@ async fn checks_latest_release_verifies_sha256_and_extracts_atomically() {
 #[tokio::test]
 async fn failed_update_preserves_existing_install_and_valid_update_replaces_it() {
     let server = MockServer::start().await;
-    let good_zip = build_zip(&[(EI_DOTNET_DLL, b"v2-dll"), (EI_WINDOWS_EXE, b"v2-exe")]).unwrap();
+    let good_zip = build_zip(&[(EI_WINDOWS_EXE, b"v2-exe")]).unwrap();
     let good_digest = sha256_hex(&good_zip);
 
     Mock::given(method("GET"))
@@ -121,7 +120,7 @@ async fn failed_update_preserves_existing_install_and_valid_update_replaces_it()
     let ei_dir = dir.path().join("ei");
     std::fs::create_dir_all(&ei_dir).unwrap();
     std::fs::write(ei_dir.join(EI_VERSION_FILE), "v3.33.0.0\n").unwrap();
-    std::fs::write(ei_dir.join(EI_DOTNET_DLL), b"v1-dll").unwrap();
+    std::fs::write(ei_dir.join(EI_WINDOWS_EXE), b"v1-exe").unwrap();
 
     let mgr = no_proxy_manager(ei_dir.clone(), &server.uri()).unwrap();
 
@@ -138,8 +137,8 @@ async fn failed_update_preserves_existing_install_and_valid_update_replaces_it()
     ));
     assert_eq!(mgr.installed_version().as_deref(), Some("v3.33.0.0"));
     assert_eq!(
-        std::fs::read(ei_dir.join(EI_DOTNET_DLL)).unwrap(),
-        b"v1-dll"
+        std::fs::read(ei_dir.join(EI_WINDOWS_EXE)).unwrap(),
+        b"v1-exe"
     );
 
     let good_release = EiReleaseInfo {
@@ -151,8 +150,8 @@ async fn failed_update_preserves_existing_install_and_valid_update_replaces_it()
         .unwrap();
     assert_eq!(mgr.installed_version().as_deref(), Some("v3.34.1.0"));
     assert_eq!(
-        std::fs::read(ei_dir.join(EI_DOTNET_DLL)).unwrap(),
-        b"v2-dll"
+        std::fs::read(ei_dir.join(EI_WINDOWS_EXE)).unwrap(),
+        b"v2-exe"
     );
     assert!(!dir.path().join("ei.backup").exists());
     assert!(!dir.path().join("ei.staging").exists());
@@ -161,7 +160,7 @@ async fn failed_update_preserves_existing_install_and_valid_update_replaces_it()
 #[tokio::test]
 async fn rejects_sha256_digest_mismatch() {
     let server = MockServer::start().await;
-    let zip_bytes = build_zip(&[(EI_DOTNET_DLL, b"tampered")]).unwrap();
+    let zip_bytes = build_zip(&[(EI_WINDOWS_EXE, b"tampered")]).unwrap();
 
     Mock::given(method("GET"))
         .and(path("/download/GW2EICLI.zip"))
