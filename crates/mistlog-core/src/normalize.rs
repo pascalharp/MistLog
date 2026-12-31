@@ -17,8 +17,8 @@ use crate::ei_schema::{
 use crate::error::{MistLogError, Result};
 use crate::model::{
     CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, DownEvent, EncounterMeta,
-    EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
-    Profession, TimelineData,
+    EncounterMode, MechanicHit, MechanicSeverity, MechanicSummary, PhaseSummary, PlayerInfo,
+    PlayerPhaseStats, Profession, TimelineData,
 };
 use crate::parser::LogParser;
 
@@ -81,10 +81,10 @@ pub(crate) fn normalize_json_log(log: &JsonLog) -> CompactReport {
 
     let encounter = build_encounter_meta(log, primary_target);
     let phases = build_phases(log, &included_players, &resolved_targets_per_phase);
-    let mechanics = build_mechanics(log);
+    let mechanics = build_mechanics(log, &players);
     let deaths = build_deaths(&included_players, &log.skill_map, &log.buff_map);
-    let downs = extract_status_events(&mechanics, &players, "Downed");
-    let got_ups = extract_status_events(&mechanics, &players, "Got up");
+    let downs = extract_status_events(&mechanics, "Downed");
+    let got_ups = extract_status_events(&mechanics, "Got up");
     let timeline = build_timeline(
         log,
         &included_players,
@@ -433,7 +433,13 @@ fn extract_core_boons(uptimes: &[JsonBuffsUptime], phase_idx: usize) -> CoreBoon
     boons
 }
 
-fn build_mechanics(log: &JsonLog) -> Vec<MechanicSummary> {
+fn build_mechanics(log: &JsonLog, players: &[PlayerInfo]) -> Vec<MechanicSummary> {
+    let by_name: HashMap<&str, usize> = players
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.name.as_str(), idx))
+        .collect();
+
     log.mechanics
         .iter()
         .map(|m| {
@@ -442,9 +448,15 @@ fn build_mechanics(log: &JsonLog) -> Vec<MechanicSummary> {
             let hits = m
                 .mechanics_data
                 .iter()
-                .map(|ev| MechanicHit {
-                    time_ms: ev.time,
-                    actor: non_empty_or(ev.actor.as_deref(), "Unknown"),
+                .map(|ev| {
+                    let player_index = ev
+                        .actor
+                        .as_deref()
+                        .and_then(|actor| by_name.get(actor).copied());
+                    MechanicHit {
+                        time_ms: ev.time,
+                        player_index,
+                    }
                 })
                 .collect();
 
@@ -452,7 +464,7 @@ fn build_mechanics(log: &JsonLog) -> Vec<MechanicSummary> {
                 name,
                 full_name,
                 description: m.description.clone().unwrap_or_default(),
-                severity: m.severity.clone().unwrap_or_default(),
+                severity: MechanicSeverity::from_ei_str(m.severity.as_deref().unwrap_or("")),
                 hits,
             }
         })
@@ -497,24 +509,14 @@ fn build_deaths(
     events
 }
 
-fn extract_status_events(
-    mechanics: &[MechanicSummary],
-    players: &[PlayerInfo],
-    mechanic_name: &str,
-) -> Vec<DownEvent> {
-    let by_name: HashMap<&str, usize> = players
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| (p.name.as_str(), idx))
-        .collect();
-
+fn extract_status_events(mechanics: &[MechanicSummary], mechanic_name: &str) -> Vec<DownEvent> {
     let mut events = Vec::new();
     for mech in mechanics {
         if !mech.name.trim().eq_ignore_ascii_case(mechanic_name) {
             continue;
         }
         for hit in &mech.hits {
-            if let Some(&player_index) = by_name.get(hit.actor.as_str()) {
+            if let Some(player_index) = hit.player_index {
                 events.push(DownEvent {
                     player_index,
                     time_ms: hit.time_ms,

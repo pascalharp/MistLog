@@ -83,7 +83,6 @@ pub struct AppConfig {
     pub html_external_scripts: bool,
     pub dps_report_user_token: Option<String>,
     pub show_account_names: bool,
-    pub show_extended_boons: bool,
     pub show_dps_bars: bool,
 }
 
@@ -109,7 +108,6 @@ impl fmt::Debug for AppConfig {
             .field("html_external_scripts", &self.html_external_scripts)
             .field("dps_report_user_token", &token)
             .field("show_account_names", &self.show_account_names)
-            .field("show_extended_boons", &self.show_extended_boons)
             .field("show_dps_bars", &self.show_dps_bars)
             .finish()
     }
@@ -136,7 +134,6 @@ impl Default for AppConfig {
             html_external_scripts: true,
             dps_report_user_token: None,
             show_account_names: false,
-            show_extended_boons: false,
             show_dps_bars: false,
         }
     }
@@ -209,7 +206,17 @@ impl AppConfig {
         }
 
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json).map_err(|err| MistLogError::io_path(path, err))?;
+        let tmp_path = path.with_extension("json.tmp");
+        if let Err(err) = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            std::io::Write::write_all(&mut file, json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+        })() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(MistLogError::io_path(path, err));
+        }
         Ok(())
     }
 }
@@ -247,7 +254,6 @@ mod tests {
         assert!(cfg.html_external_scripts);
         assert_eq!(cfg.dps_report_user_token, None);
         assert!(!cfg.show_account_names);
-        assert!(!cfg.show_extended_boons);
         assert!(!cfg.show_dps_bars);
     }
 
@@ -346,5 +352,31 @@ mod tests {
         cfg.auto_parse_backlog = true;
         cfg.max_auto_parse_mb = 0;
         assert!(cfg.eligible_for_backlog_parse(EncounterCategory::Raid, 200 * one_mb));
+    }
+
+    #[test]
+    fn save_to_path_overwrites_existing_config_without_leaving_temp_files() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let first = AppConfig {
+            max_auto_parse_mb: 15,
+            ..AppConfig::default()
+        };
+        first.save_to_path(&path).unwrap();
+
+        let second = AppConfig {
+            max_auto_parse_mb: 75,
+            show_dps_bars: true,
+            ..AppConfig::default()
+        };
+        second.save_to_path(&path).unwrap();
+
+        assert_eq!(AppConfig::load_from_path(&path).unwrap(), second);
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
     }
 }

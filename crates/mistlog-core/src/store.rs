@@ -960,7 +960,6 @@ impl MistLogStore {
             .map_err(|err| MistLogError::io_path(&plan.logs_root, err))?;
 
         let mut report = CleanupReport::default();
-        let mut deleted_keys = Vec::new();
 
         for target in &plan.targets {
             let is_pinned: bool = self
@@ -995,7 +994,17 @@ impl MistLogStore {
                 Ok(()) => {
                     report.deleted_count = report.deleted_count.saturating_add(1);
                     report.freed_bytes = report.freed_bytes.saturating_add(target.size_bytes);
-                    deleted_keys.push(target.key.as_str().to_owned());
+                    if let Err(err) = self.purge_deleted_key_row(target.key.as_str(), &mut report) {
+                        tracing::warn!(
+                            key = %target.key,
+                            error = %err,
+                            "log file deleted but DB row cleanup failed"
+                        );
+                        report.failed.push(CleanupFailure {
+                            path: target.path.clone(),
+                            reason: format!("deleted file, but index update failed: {err}"),
+                        });
+                    }
                 }
                 Err(err) => {
                     report.failed.push(CleanupFailure {
@@ -1006,35 +1015,35 @@ impl MistLogStore {
             }
         }
 
-        if !deleted_keys.is_empty() {
-            let tx = self.conn.transaction()?;
-            let mut html_to_unlink = Vec::new();
-            for key in &deleted_keys {
-                let row: Option<(i64, i64)> = tx
-                    .query_row(
-                        "SELECT CASE WHEN report_blob IS NOT NULL THEN 1 ELSE 0 END, html_cached
-                         FROM logs WHERE key = ?1",
-                        params![key],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((has_report, has_html)) = row {
-                    if has_report != 0 {
-                        report.cache_entries_removed =
-                            report.cache_entries_removed.saturating_add(1);
-                    }
-                    if has_html != 0 {
-                        report.html_entries_removed = report.html_entries_removed.saturating_add(1);
-                        html_to_unlink.push(key.clone());
-                    }
-                }
-                tx.execute("DELETE FROM logs WHERE key = ?1", params![key])?;
-            }
-            tx.commit()?;
-            remove_html_files(&self.html_dir, &html_to_unlink);
-        }
-
         Ok(report)
+    }
+
+    fn purge_deleted_key_row(&mut self, key: &str, report: &mut CleanupReport) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT CASE WHEN report_blob IS NOT NULL THEN 1 ELSE 0 END, html_cached
+                 FROM logs WHERE key = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let mut unlink_html = false;
+        if let Some((has_report, has_html)) = row {
+            if has_report != 0 {
+                report.cache_entries_removed = report.cache_entries_removed.saturating_add(1);
+            }
+            if has_html != 0 {
+                report.html_entries_removed = report.html_entries_removed.saturating_add(1);
+                unlink_html = true;
+            }
+        }
+        tx.execute("DELETE FROM logs WHERE key = ?1", params![key])?;
+        tx.commit()?;
+        if unlink_html {
+            remove_html_files(&self.html_dir, &[key.to_owned()]);
+        }
+        Ok(())
     }
 
     /// Permanently deletes a single validated archive entry beneath `logs_dir` and cascades to
@@ -2553,5 +2562,37 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert!(fs::symlink_metadata(&link_path).is_ok());
         assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn execute_cleanup_preserves_partial_success_when_one_target_fails() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        let p_ok = logs_dir.join("VG/20261201-200000.zevtc");
+        let p_missing = logs_dir.join("VG/20261202-200000.zevtc");
+        write_zevtc(&p_ok, 15438, 64);
+        write_zevtc(&p_missing, 15438, 64);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        store.rescan(&logs_dir).unwrap();
+
+        let plan = store
+            .build_cleanup_plan(&logs_dir, &ArchiveFilter::default(), 0)
+            .unwrap();
+        assert_eq!(plan.targets.len(), 2);
+
+        // Simulate external deletion or lock between dry-run plan and execution.
+        fs::remove_file(&p_missing).unwrap();
+
+        let report = store.execute_cleanup(&plan).unwrap();
+        assert_eq!(report.deleted_count, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert!(!p_ok.exists());
+        assert_eq!(store.stats().unwrap().total_logs, 1);
     }
 }

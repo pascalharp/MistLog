@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use crate::model::{CompactReport, CoreBoons};
+use crate::model::{CompactReport, CoreBoons, MechanicSeverity};
 
 pub const DEFAULT_WIPE_TRIAGE_INCIDENTS: usize = 3;
 pub const DEFAULT_MECHANIC_WINDOW_MS: i64 = 5_000;
@@ -22,8 +22,10 @@ pub fn is_player_status_mechanic(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("got up")
         || trimmed.eq_ignore_ascii_case("dc")
         || trimmed.eq_ignore_ascii_case("resp")
+        || trimmed.eq_ignore_ascii_case("res")
 }
 
+/// Elite Insights mechanic severity tier moved to [`crate::model::MechanicSeverity`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriageIncidentKind {
     Downed,
@@ -35,6 +37,7 @@ pub enum TriageIncidentKind {
 pub struct CorrelatedMechanic {
     pub name: String,
     pub full_name: String,
+    pub severity: MechanicSeverity,
     pub time_ms: i64,
     pub delta_ms: i64,
 }
@@ -61,7 +64,7 @@ pub struct PhaseMechanicRow {
     pub name: String,
     pub full_name: String,
     pub description: String,
-    pub severity: String,
+    pub severity: MechanicSeverity,
     pub total_hits: usize,
     pub per_player: Vec<PlayerMechanicCount>,
 }
@@ -302,16 +305,13 @@ fn find_nearby_mechanics(
     inc: &TriageIncident,
     abs_window: i64,
 ) -> Vec<CorrelatedMechanic> {
-    let Some(player) = report.players.get(inc.player_index) else {
-        return Vec::new();
-    };
     let mut nearby = Vec::new();
     for mech in &report.mechanics {
         if is_player_status_mechanic(&mech.name) {
             continue;
         }
         for hit in &mech.hits {
-            if hit.actor != player.name {
+            if hit.player_index != Some(inc.player_index) {
                 continue;
             }
             let delta_anchor = hit.time_ms.saturating_sub(inc.anchor_time_ms);
@@ -322,6 +322,7 @@ fn find_nearby_mechanics(
                 nearby.push(CorrelatedMechanic {
                     name: mech.name.clone(),
                     full_name: mech.full_name.clone(),
+                    severity: mech.severity,
                     time_ms: hit.time_ms,
                     delta_ms: delta_anchor,
                 });
@@ -339,13 +340,6 @@ pub fn phase_mechanic_counts(report: &CompactReport, phase_idx: usize) -> Vec<Ph
         return Vec::new();
     };
 
-    let by_name: HashMap<&str, usize> = report
-        .players
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| (p.name.as_str(), idx))
-        .collect();
-
     let mut rows = Vec::new();
     for mech in &report.mechanics {
         if is_player_status_mechanic(&mech.name) {
@@ -359,7 +353,10 @@ pub fn phase_mechanic_counts(report: &CompactReport, phase_idx: usize) -> Vec<Ph
             if hit.time_ms < phase.start_ms || hit.time_ms > phase.end_ms {
                 continue;
             }
-            if let Some(&player_index) = by_name.get(hit.actor.as_str()) {
+            let Some(player_index) = hit.player_index else {
+                continue;
+            };
+            if player_index < report.players.len() {
                 per_player_map
                     .entry(player_index)
                     .or_default()
@@ -387,7 +384,7 @@ pub fn phase_mechanic_counts(report: &CompactReport, phase_idx: usize) -> Vec<Ph
             name: mech.name.clone(),
             full_name: mech.full_name.clone(),
             description: mech.description.clone(),
-            severity: mech.severity.clone(),
+            severity: mech.severity,
             total_hits,
             per_player,
         });
@@ -613,39 +610,39 @@ mod tests {
                     name: "Downed".to_owned(),
                     full_name: "Downed".to_owned(),
                     description: String::new(),
-                    severity: "0".to_owned(),
+                    severity: MechanicSeverity::Critical,
                     hits: vec![MechanicHit {
                         time_ms: 10_000,
-                        actor: "Alice".to_owned(),
+                        player_index: Some(0),
                     }],
                 },
                 MechanicSummary {
                     name: "Got up".to_owned(),
                     full_name: "Got up".to_owned(),
                     description: String::new(),
-                    severity: "1".to_owned(),
+                    severity: MechanicSeverity::High,
                     hits: vec![MechanicHit {
                         time_ms: 15_000,
-                        actor: "Alice".to_owned(),
+                        player_index: Some(0),
                     }],
                 },
                 MechanicSummary {
                     name: "Shockwave".to_owned(),
                     full_name: "Shockwave Hit".to_owned(),
                     description: "Jump over ring".to_owned(),
-                    severity: "2".to_owned(),
+                    severity: MechanicSeverity::Medium,
                     hits: vec![
                         MechanicHit {
                             time_ms: 8_000,
-                            actor: "Alice".to_owned(),
+                            player_index: Some(0),
                         },
                         MechanicHit {
                             time_ms: 35_000,
-                            actor: "Alice".to_owned(),
+                            player_index: Some(0),
                         },
                         MechanicHit {
                             time_ms: 90_000,
-                            actor: "Alice".to_owned(),
+                            player_index: Some(0),
                         },
                     ],
                 },
@@ -653,10 +650,10 @@ mod tests {
                     name: "UnusedInSub".to_owned(),
                     full_name: "Unused".to_owned(),
                     description: String::new(),
-                    severity: "1".to_owned(),
+                    severity: MechanicSeverity::High,
                     hits: vec![MechanicHit {
                         time_ms: 5_000,
-                        actor: "Bob".to_owned(),
+                        player_index: Some(1),
                     }],
                 },
             ],
@@ -807,10 +804,10 @@ mod tests {
             name: "Slam".to_owned(),
             full_name: "Lethal Slam".to_owned(),
             description: String::new(),
-            severity: "high".to_owned(),
+            severity: MechanicSeverity::High,
             hits: vec![MechanicHit {
                 time_ms: 67_500,
-                actor: "Alice".to_owned(),
+                player_index: Some(0),
             }],
         }];
 
@@ -842,10 +839,10 @@ mod tests {
             name: "Bleed".to_owned(),
             full_name: "Fatal Bleed".to_owned(),
             description: String::new(),
-            severity: "high".to_owned(),
+            severity: MechanicSeverity::High,
             hits: vec![MechanicHit {
                 time_ms: 24_000,
-                actor: "Alice".to_owned(),
+                player_index: Some(0),
             }],
         }];
 
@@ -894,5 +891,104 @@ mod tests {
         assert_eq!(incidents[0].anchor_time_ms, 12_000);
         assert_eq!(incidents[0].down_time_ms, Some(12_000));
         assert_eq!(incidents[0].death_time_ms, Some(15_000));
+    }
+
+    #[test]
+    fn parses_mechanic_severity_and_filters_res_status() {
+        assert!(is_player_status_mechanic("Res"));
+        assert!(is_player_status_mechanic("res"));
+        assert!(is_player_status_mechanic("Downed"));
+        assert!(!is_player_status_mechanic("Targeted Expulsion (Spread)"));
+
+        assert_eq!(
+            MechanicSeverity::from_ei_str("Sev0"),
+            MechanicSeverity::Critical
+        );
+        assert_eq!(
+            MechanicSeverity::from_ei_str("0"),
+            MechanicSeverity::Critical
+        );
+        assert_eq!(
+            MechanicSeverity::from_ei_str("Critical"),
+            MechanicSeverity::Critical
+        );
+        assert_eq!(
+            MechanicSeverity::from_ei_str("Sev1"),
+            MechanicSeverity::High
+        );
+        assert_eq!(
+            MechanicSeverity::from_ei_str("high"),
+            MechanicSeverity::High
+        );
+        assert_eq!(
+            MechanicSeverity::from_ei_str("Sev2"),
+            MechanicSeverity::Medium
+        );
+        assert_eq!(MechanicSeverity::from_ei_str("Sev3"), MechanicSeverity::Low);
+        assert_eq!(
+            MechanicSeverity::from_ei_str("Sev4"),
+            MechanicSeverity::Informational
+        );
+        assert_eq!(
+            MechanicSeverity::from_ei_str("unknown"),
+            MechanicSeverity::Informational
+        );
+
+        assert!(MechanicSeverity::Critical.is_lethal_tier());
+        assert!(MechanicSeverity::High.is_lethal_tier());
+        assert!(!MechanicSeverity::Medium.is_lethal_tier());
+        assert!(!MechanicSeverity::Low.is_lethal_tier());
+        assert!(!MechanicSeverity::Informational.is_lethal_tier());
+
+        let mut report = base_report();
+        report.mechanics[2].severity = MechanicSeverity::High;
+        let incidents = phase_wipe_triage(&report, 0, 1, 5_000);
+        assert_eq!(
+            incidents[0].nearby_mechanics[0].severity,
+            MechanicSeverity::High
+        );
+    }
+
+    #[test]
+    fn down_to_death_anchor_matches_down_timestamp_for_simultaneous_hit_and_mechanic() {
+        let mut report = base_report();
+        report.downs = vec![DownEvent {
+            player_index: 0,
+            time_ms: 348_000,
+        }];
+        report.got_ups.clear();
+        report.deaths = vec![DeathEvent {
+            player_index: 0,
+            death_time_ms: 350_900,
+            to_down: vec![crate::model::DeathHit {
+                time_ms: 348_000,
+                relative_ms: -2_900,
+                skill_id: 1,
+                skill_name: "Swarm of Mordremoth".to_owned(),
+                indirect: false,
+                source: "Heart 2".to_owned(),
+                damage: 21_893,
+            }],
+            to_kill: Vec::new(),
+        }];
+        report.phases[0].end_ms = 400_000;
+        report.mechanics = vec![MechanicSummary {
+            name: "Heart.B".to_owned(),
+            full_name: "Heart Bees".to_owned(),
+            description: String::new(),
+            severity: MechanicSeverity::Critical,
+            hits: vec![MechanicHit {
+                time_ms: 348_000,
+                player_index: Some(0),
+            }],
+        }];
+
+        let incidents = phase_wipe_triage(&report, 0, 10, 5_000);
+        assert_eq!(incidents.len(), 1);
+        let inc = &incidents[0];
+        assert_eq!(inc.anchor_time_ms, 348_000);
+        let hit_delta_from_anchor = report.deaths[0].to_down[0].time_ms - inc.anchor_time_ms;
+        assert_eq!(hit_delta_from_anchor, 0);
+        assert_eq!(inc.nearby_mechanics[0].delta_ms, 0);
     }
 }

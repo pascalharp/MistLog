@@ -34,8 +34,8 @@ pub use key::CacheKey;
 pub use log_index::{LogEntry, LogFormat, LogTimestamp, resolve_rel_path, scan_logs_dir};
 pub use model::{
     CACHE_SCHEMA_VERSION, CompactReport, CoreBoons, DeathEvent, DeathHit, DownEvent, EncounterMeta,
-    EncounterMode, MechanicHit, MechanicSummary, PhaseSummary, PlayerInfo, PlayerPhaseStats,
-    Profession, TimelineData,
+    EncounterMode, MechanicHit, MechanicSeverity, MechanicSummary, PhaseSummary, PlayerInfo,
+    PlayerPhaseStats, Profession, TimelineData,
 };
 pub use normalize::{parse_and_normalize_file, parse_log_to_compact};
 pub use parser::{LogParser, RawJsonOutput};

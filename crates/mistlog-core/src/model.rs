@@ -7,7 +7,7 @@ use crate::constants::{
     COLOR_RANGER, COLOR_REVENANT, COLOR_THIEF, COLOR_UNKNOWN, COLOR_WARRIOR,
 };
 
-pub const CACHE_SCHEMA_VERSION: u32 = 7;
+pub const CACHE_SCHEMA_VERSION: u32 = 8;
 
 /// Typed Guild Wars 2 core profession or elite specialization (including *Visions of Eternity*).
 ///
@@ -366,10 +366,83 @@ pub struct PhaseSummary {
     pub players: Vec<PlayerPhaseStats>,
 }
 
+/// Elite Insights mechanic severity tier matching the 5 HTML report tabs (`Sev0`..`Sev4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MechanicSeverity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Informational,
+}
+
+impl MechanicSeverity {
+    pub const ALL: [Self; 5] = [
+        Self::Critical,
+        Self::High,
+        Self::Medium,
+        Self::Low,
+        Self::Informational,
+    ];
+
+    /// Parses Elite Insights severity strings (`"Sev0"`..`"Sev4"`, `"0"`..`"4"`, or tier names).
+    /// Unknown values default to [`Self::Informational`].
+    pub fn from_ei_str(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("sev0")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("critical")
+        {
+            Self::Critical
+        } else if trimmed.eq_ignore_ascii_case("sev1")
+            || trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("high")
+        {
+            Self::High
+        } else if trimmed.eq_ignore_ascii_case("sev2")
+            || trimmed == "2"
+            || trimmed.eq_ignore_ascii_case("medium")
+        {
+            Self::Medium
+        } else if trimmed.eq_ignore_ascii_case("sev3")
+            || trimmed == "3"
+            || trimmed.eq_ignore_ascii_case("low")
+        {
+            Self::Low
+        } else {
+            Self::Informational
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Critical => "Critical",
+            Self::High => "High",
+            Self::Medium => "Medium",
+            Self::Low => "Low",
+            Self::Informational => "Informational",
+        }
+    }
+
+    pub const fn is_lethal_tier(self) -> bool {
+        matches!(self, Self::Critical | Self::High)
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Critical => 0,
+            Self::High => 1,
+            Self::Medium => 2,
+            Self::Low => 3,
+            Self::Informational => 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MechanicHit {
     pub time_ms: i64,
-    pub actor: String,
+    pub player_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,7 +450,7 @@ pub struct MechanicSummary {
     pub name: String,
     pub full_name: String,
     pub description: String,
-    pub severity: String,
+    pub severity: MechanicSeverity,
     pub hits: Vec<MechanicHit>,
 }
 
