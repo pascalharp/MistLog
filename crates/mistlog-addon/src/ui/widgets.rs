@@ -117,37 +117,52 @@ fn with_button_colors<R>(
     f()
 }
 
-/// Renders a category filter pill that stays neutral when all categories are enabled
-/// (unfiltered default) and highlights active selection only when narrowing the list.
-pub fn filter_pill(ui: &Ui<'_>, label: &str, active: &mut bool, any_filter_active: bool) -> bool {
-    let clicked = if !any_filter_active {
-        with_button_colors(
-            ui,
-            [0.20, 0.22, 0.26, 0.90],
-            [0.26, 0.29, 0.35, 0.95],
-            COLOR_ACCENT,
-            [0.84, 0.86, 0.90, 1.0],
-            || ui.button(label),
-        )
-    } else if *active {
-        with_button_colors(
-            ui,
-            COLOR_ACCENT,
+/// Renders a compact outlined category filter chip using a translucent blue fill
+/// and border when enabled and muted styling when disabled.
+pub fn filter_pill(ui: &Ui<'_>, label: &str, active: &mut bool) -> bool {
+    let frame_h = ui.frame_height();
+    let pad_x = 6.0_f32;
+    let text_size = ui.calc_text_size(label);
+    let width = text_size[0] + pad_x * 2.0;
+
+    let pos = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(label, [width, frame_h]);
+    let hovered = ui.is_item_hovered();
+
+    let (bg, border, text_color) = if *active {
+        let alpha = if hovered { 0.38 } else { 0.28 };
+        (
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], alpha],
             COLOR_ACCENT_HOVER,
-            COLOR_ACCENT,
             [1.0, 1.0, 1.0, 1.0],
-            || ui.button(label),
+        )
+    } else if hovered {
+        (
+            [0.22, 0.24, 0.29, 0.90],
+            [0.42, 0.46, 0.54, 0.85],
+            [0.96, 0.97, 0.99, 1.0],
         )
     } else {
-        with_button_colors(
-            ui,
+        (
             [0.14, 0.15, 0.18, 0.70],
-            COLOR_MUTED_BTN_HOVER,
-            COLOR_MUTED_BTN,
+            [0.28, 0.30, 0.35, 0.60],
             COLOR_TEXT_MUTED,
-            || ui.button(label),
         )
     };
+
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], bg)
+        .filled(true)
+        .rounding(3.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + width, pos[1] + frame_h], border)
+        .rounding(3.0)
+        .build();
+    draw.add_text(
+        [pos[0] + pad_x, pos[1] + (frame_h - text_size[1]) * 0.5],
+        text_color,
+        label,
+    );
 
     if clicked {
         *active = !*active;
@@ -939,4 +954,163 @@ pub fn render_table_text_centered(ui: &Ui<'_>, text: &str, color: [f32; 4]) {
     let draw_x = screen_pos[0] + ((avail - size[0]) * 0.5).max(0.0);
     ui.get_window_draw_list()
         .add_text([draw_x, screen_pos[1]], color, text);
+}
+
+/// Computes the exact pixel width required for [`segmented_toggle_pair`].
+pub fn segmented_toggle_pair_width(ui: &Ui<'_>, label_a: &str, label_b: &str) -> f32 {
+    let pad_x = 8.0_f32;
+    let w_a = ui.calc_text_size(label_a)[0] + pad_x * 2.0;
+    let w_b = ui.calc_text_size(label_b)[0] + pad_x * 2.0;
+    w_a + w_b
+}
+
+/// Renders two joined compact toggle chips styled to match `phase_chip`.
+/// Returns `true` when the selection changed.
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_toggle_pair(
+    ui: &Ui<'_>,
+    id_a: &str,
+    label_a: &str,
+    tip_a: &str,
+    id_b: &str,
+    label_b: &str,
+    tip_b: &str,
+    is_a_active: &mut bool,
+) -> bool {
+    let frame_h = ui.frame_height();
+    let pad_x = 8.0_f32;
+    let mut changed = false;
+
+    let size_a = ui.calc_text_size(label_a);
+    let w_a = size_a[0] + pad_x * 2.0;
+    let pos_a = ui.cursor_screen_pos();
+    let clicked_a = ui.invisible_button(id_a, [w_a, frame_h]);
+    let hovered_a = ui.is_item_hovered();
+    draw_segment_chip(
+        ui,
+        pos_a,
+        [w_a, frame_h],
+        label_a,
+        size_a,
+        *is_a_active,
+        hovered_a,
+        pad_x,
+    );
+    if hovered_a && !tip_a.is_empty() {
+        ui.tooltip_text(tip_a);
+    }
+    if clicked_a && !*is_a_active {
+        *is_a_active = true;
+        changed = true;
+    }
+
+    ui.same_line_with_spacing(0.0, 0.0);
+
+    let size_b = ui.calc_text_size(label_b);
+    let w_b = size_b[0] + pad_x * 2.0;
+    let pos_b = ui.cursor_screen_pos();
+    let clicked_b = ui.invisible_button(id_b, [w_b, frame_h]);
+    let hovered_b = ui.is_item_hovered();
+    draw_segment_chip(
+        ui,
+        pos_b,
+        [w_b, frame_h],
+        label_b,
+        size_b,
+        !*is_a_active,
+        hovered_b,
+        pad_x,
+    );
+    if hovered_b && !tip_b.is_empty() {
+        ui.tooltip_text(tip_b);
+    }
+    if clicked_b && *is_a_active {
+        *is_a_active = false;
+        changed = true;
+    }
+
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_segment_chip(
+    ui: &Ui<'_>,
+    pos: [f32; 2],
+    size: [f32; 2],
+    label: &str,
+    text_size: [f32; 2],
+    selected: bool,
+    hovered: bool,
+    pad_x: f32,
+) {
+    let (bg, border, text_color) = if selected {
+        (
+            [COLOR_ACCENT[0], COLOR_ACCENT[1], COLOR_ACCENT[2], 0.28],
+            COLOR_ACCENT_HOVER,
+            [1.0, 1.0, 1.0, 1.0],
+        )
+    } else if hovered {
+        (
+            [0.22, 0.24, 0.29, 0.90],
+            [0.42, 0.46, 0.54, 0.85],
+            [0.96, 0.97, 0.99, 1.0],
+        )
+    } else {
+        (
+            [0.14, 0.15, 0.18, 0.65],
+            [0.28, 0.30, 0.35, 0.60],
+            [0.72, 0.74, 0.78, 1.0],
+        )
+    };
+    let draw = ui.get_window_draw_list();
+    draw.add_rect(pos, [pos[0] + size[0], pos[1] + size[1]], bg)
+        .filled(true)
+        .rounding(2.0)
+        .build();
+    draw.add_rect(pos, [pos[0] + size[0], pos[1] + size[1]], border)
+        .rounding(2.0)
+        .build();
+    draw.add_text(
+        [pos[0] + pad_x, pos[1] + (size[1] - text_size[1]) * 0.5],
+        text_color,
+        label,
+    );
+}
+
+/// Draws a horizontal top border across the active table cell, extending 8 px on each side so
+/// Dear `ImGui` clips each segment seamlessly against its column's `ClipRect` with zero gaps.
+pub fn draw_cell_top_divider(ui: &Ui<'_>) {
+    let cur = ui.cursor_screen_pos();
+    let avail = ui.content_region_avail()[0];
+    let y = cur[1] - 2.0;
+    ui.get_window_draw_list()
+        .add_line(
+            [cur[0] - 8.0, y],
+            [cur[0] + avail + 8.0, y],
+            [0.36, 0.40, 0.48, 0.85],
+        )
+        .thickness(1.0)
+        .build();
+}
+
+/// Draws a filled vector disclosure chevron (`>` when collapsed, `v` when expanded) vertically
+/// centered within `line_h` starting at `origin`.
+pub fn draw_disclosure_chevron(
+    ui: &Ui<'_>,
+    origin: [f32; 2],
+    line_h: f32,
+    expanded: bool,
+    color: [f32; 4],
+) {
+    let cy = origin[1] + line_h * 0.5;
+    let cx = origin[0] + 4.5;
+    let (p1, p2, p3) = if expanded {
+        ([cx - 3.6, cy - 2.0], [cx + 3.6, cy - 2.0], [cx, cy + 2.8])
+    } else {
+        ([cx - 2.0, cy - 3.6], [cx + 2.8, cy], [cx - 2.0, cy + 3.6])
+    };
+    ui.get_window_draw_list()
+        .add_triangle(p1, p2, p3, color)
+        .filled(true)
+        .build();
 }

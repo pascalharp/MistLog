@@ -9,7 +9,6 @@ const QUICK_ACCESS_HOVER_PNG: &[u8] =
 
 /// Embedded core Guild Wars 2 boon icons matching [`mistlog_core::CoreBoons`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
 pub enum BoonIcon {
     Might,
     Fury,
@@ -26,23 +25,22 @@ pub enum BoonIcon {
 }
 
 impl BoonIcon {
-    #[allow(dead_code)]
+    /// Priority display order keeping the 7 most-checked raid boons leftmost.
     pub const ALL: [Self; 12] = [
-        Self::Might,
-        Self::Fury,
         Self::Quickness,
         Self::Alacrity,
+        Self::Might,
+        Self::Fury,
         Self::Protection,
-        Self::Regeneration,
         Self::Stability,
         Self::Aegis,
+        Self::Regeneration,
         Self::Vigor,
         Self::Resolution,
         Self::Swiftness,
         Self::Resistance,
     ];
 
-    #[allow(dead_code)]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Might => "Might",
@@ -57,6 +55,44 @@ impl BoonIcon {
             Self::Resolution => "Resolution",
             Self::Swiftness => "Swiftness",
             Self::Resistance => "Resistance",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Quickness => "Qk",
+            Self::Alacrity => "Al",
+            Self::Might => "Mi",
+            Self::Fury => "Fu",
+            Self::Protection => "Pr",
+            Self::Stability => "St",
+            Self::Aegis => "Ae",
+            Self::Regeneration => "Rg",
+            Self::Vigor => "Vg",
+            Self::Resolution => "Rs",
+            Self::Swiftness => "Sw",
+            Self::Resistance => "Rr",
+        }
+    }
+
+    pub const fn is_stacking(self) -> bool {
+        matches!(self, Self::Might | Self::Stability)
+    }
+
+    pub const fn unit_description(self) -> &'static str {
+        match self {
+            Self::Might => "Average stacks (max 25)",
+            Self::Stability => "Average stacks",
+            Self::Quickness
+            | Self::Alacrity
+            | Self::Fury
+            | Self::Protection
+            | Self::Aegis
+            | Self::Regeneration
+            | Self::Vigor
+            | Self::Resolution
+            | Self::Swiftness
+            | Self::Resistance => "Duration uptime (%)",
         }
     }
 }
@@ -267,7 +303,6 @@ pub fn profession_asset(spec: &Profession) -> Option<(&'static str, &'static [u8
     })
 }
 
-#[allow(dead_code)]
 pub fn boon_asset(boon: BoonIcon) -> (&'static str, &'static [u8]) {
     match boon {
         BoonIcon::Might => (
@@ -334,7 +369,6 @@ pub fn profession_texture(spec: &Profession) -> Option<nexus::imgui::TextureId> 
 }
 
 /// Lazily resolves a core boon icon as an `imgui::TextureId`.
-#[allow(dead_code)]
 pub fn boon_texture(boon: BoonIcon) -> Option<nexus::imgui::TextureId> {
     let (id, bytes) = boon_asset(boon);
     nexus::texture::get_texture_or_create_from_memory(id, bytes).map(|tex| tex.id())

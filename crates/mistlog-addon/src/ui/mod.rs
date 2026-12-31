@@ -1,7 +1,10 @@
 mod options;
 mod sidebar;
 mod summary;
+mod tab_boons;
+mod tab_deaths;
 mod tab_dps;
+mod tab_mechanics;
 mod widgets;
 
 use std::sync::{Mutex, PoisonError};
@@ -13,7 +16,7 @@ use crate::state::{
     is_settings_open, is_summary_undocked, is_undocked_open, set_main_open, set_settings_open,
     set_undocked_open, undock_summary, with_snapshot_try_read,
 };
-use crate::ui::sidebar::{SidebarState, render_sidebar};
+use crate::ui::sidebar::{SidebarAction, SidebarState, render_sidebar};
 use crate::ui::summary::{SummaryAction, SummaryUiState, render_summary};
 
 const DEFAULT_MAIN_WIDTH: f32 = 945.0;
@@ -95,6 +98,7 @@ fn render_main_window(ui: &Ui<'_>, layout: &mut UiLayoutState) {
 
     let undocked = is_summary_undocked();
     let mut trigger_undock = false;
+    let mut trigger_dock = false;
 
     win.build(ui, || {
         let win_size = ui.window_size();
@@ -102,7 +106,9 @@ fn render_main_window(ui: &Ui<'_>, layout: &mut UiLayoutState) {
 
         let rendered = with_snapshot_try_read(|snap| {
             if undocked {
-                render_sidebar(ui, &mut layout.sidebar, snap);
+                if render_sidebar(ui, &mut layout.sidebar, snap) == SidebarAction::DockSummary {
+                    trigger_dock = true;
+                }
                 return;
             }
 
@@ -114,7 +120,9 @@ fn render_main_window(ui: &Ui<'_>, layout: &mut UiLayoutState) {
             ChildWindow::new("##mistlog_sidebar")
                 .size([layout.sidebar_width, 0.0])
                 .build(ui, || {
-                    render_sidebar(ui, &mut layout.sidebar, snap);
+                    if render_sidebar(ui, &mut layout.sidebar, snap) == SidebarAction::DockSummary {
+                        trigger_dock = true;
+                    }
                 });
 
             ui.same_line_with_spacing(0.0, 2.0);
@@ -139,6 +147,12 @@ fn render_main_window(ui: &Ui<'_>, layout: &mut UiLayoutState) {
             layout.docked_total_width = win_size[0].max(layout.sidebar_width + MIN_SUMMARY_WIDTH);
             undock_summary();
             layout.pending_main_size = Some([layout.sidebar_width + 24.0, layout.last_main_height]);
+        } else if trigger_dock {
+            dock_summary();
+            let restore_w = layout
+                .docked_total_width
+                .max(layout.sidebar_width + MIN_SUMMARY_WIDTH + 60.0);
+            layout.pending_main_size = Some([restore_w, layout.last_main_height]);
         }
     });
 

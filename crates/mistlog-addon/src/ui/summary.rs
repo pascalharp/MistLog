@@ -9,12 +9,16 @@ use crate::format::{
     format_local_file_url, format_phase_range,
 };
 use crate::state::{EngineCommand, JobPriority, UiSnapshot, send_command};
+use crate::ui::tab_boons::{BoonsTabState, render_boons_tab};
+use crate::ui::tab_deaths::{DeathsTabState, render_deaths_tab};
 use crate::ui::tab_dps::{DpsTabState, render_dps_tab};
+use crate::ui::tab_mechanics::{MechanicsTabState, render_mechanics_tab};
 use crate::ui::widgets::{
     ActionButtonClick, ActionButtonState, COLOR_ACCENT, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE,
     accent_button, align_right_on_same_line, danger_button, disabled_button_with_tooltip,
     icon_button_dock, icon_button_pin, icon_button_trash, icon_button_undock, phase_chip,
-    render_busy_pill, render_spinner, status_action_button, trash_button_width, underline_tab,
+    render_busy_pill, render_spinner, segmented_toggle_pair, segmented_toggle_pair_width,
+    status_action_button, trash_button_width, underline_tab,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,6 +27,7 @@ enum SummaryTab {
     Dps,
     Boons,
     Deaths,
+    Mechanics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +41,9 @@ pub enum SummaryAction {
 pub struct SummaryUiState {
     confirming_delete_key: Option<CacheKey>,
     dps: DpsTabState,
+    boons: BoonsTabState,
+    deaths: DeathsTabState,
+    mechanics: MechanicsTabState,
     selected_tab: SummaryTab,
     selected_phase: usize,
     last_report_key: Option<CacheKey>,
@@ -56,6 +64,8 @@ pub fn render_summary(
     }
     if state.last_report_key != snap.active_key {
         state.selected_phase = 0;
+        state.deaths.reset_expansions();
+        state.mechanics.reset_selection();
         state.last_report_key.clone_from(&snap.active_key);
     }
 
@@ -127,7 +137,7 @@ fn render_local_html_action(
     } else {
         (
             ActionButtonState::Disabled,
-            "Install GW2EICLI to generate local HTML",
+            "Install Elite Insights to generate local HTML",
         )
     };
 
@@ -341,8 +351,20 @@ fn render_body(
         if state.selected_phase >= report.phases.len() {
             state.selected_phase = 0;
         }
+        let prev_phase = state.selected_phase;
         render_phase_bar(ui, report, &mut state.selected_phase);
-        render_summary_tabs(ui, &mut state.selected_tab);
+        if state.selected_phase != prev_phase {
+            state.deaths.reset_expansions();
+            state.mechanics.reset_selection();
+        }
+        let death_count = state.deaths.incident_count(report, state.selected_phase);
+        render_summary_tabs(
+            ui,
+            &mut state.selected_tab,
+            death_count,
+            &mut state.boons.use_active,
+            &mut state.deaths.deaths_only,
+        );
         ui.separator();
 
         match state.selected_tab {
@@ -354,12 +376,27 @@ fn render_body(
                 snap.config.show_dps_bars,
                 snap.config.show_account_names,
             ),
-            SummaryTab::Boons => {
-                render_centered_message(ui, "Boons", Some("Coming soon"));
-            }
-            SummaryTab::Deaths => {
-                render_centered_message(ui, "Deaths & Mechanics", Some("Coming soon"));
-            }
+            SummaryTab::Boons => render_boons_tab(
+                ui,
+                &mut state.boons,
+                report,
+                state.selected_phase,
+                snap.config.show_account_names,
+            ),
+            SummaryTab::Deaths => render_deaths_tab(
+                ui,
+                &mut state.deaths,
+                report,
+                state.selected_phase,
+                snap.config.show_account_names,
+            ),
+            SummaryTab::Mechanics => render_mechanics_tab(
+                ui,
+                &mut state.mechanics,
+                report,
+                state.selected_phase,
+                snap.config.show_account_names,
+            ),
         }
         return;
     }
@@ -368,7 +405,7 @@ fn render_body(
         render_centered_spinner(
             ui,
             "Parsing encounter summary...",
-            "Running GW2EICLI in background",
+            "Analyzing combat log with Elite Insights...",
         );
         return;
     }
@@ -379,7 +416,7 @@ fn render_body(
     }
 
     match &snap.ei_status {
-        None => render_centered_spinner(ui, "Checking GW2EICLI...", "Probing runtime health"),
+        None => render_centered_spinner(ui, "Checking Elite Insights...", "Probing runtime health"),
         Some(EiRuntimeStatus::Ready { .. }) => {
             render_centered_parse_prompt(ui, &entry.key);
         }
@@ -522,7 +559,7 @@ fn render_centered_not_installed(ui: &Ui<'_>, installing: bool) {
     let cur = ui.cursor_pos();
     ui.set_cursor_pos([cur[0], cur[1] + ((avail[1] - 80.0) * 0.40).max(16.0)]);
 
-    let title = "Elite Insights CLI is not installed";
+    let title = "Elite Insights is not installed";
     let tw = ui.calc_text_size(title)[0];
     ui.set_cursor_pos([
         cur[0] + ((avail[0] - tw) * 0.5).max(0.0),
@@ -530,7 +567,7 @@ fn render_centered_not_installed(ui: &Ui<'_>, installing: bool) {
     ]);
     ui.text(title);
 
-    let sub = "Install GW2EICLI to parse DPS summaries and local HTML reports.";
+    let sub = "Install Elite Insights to parse DPS summaries and local HTML reports.";
     let sw = ui.calc_text_size(sub)[0];
     ui.set_cursor_pos([
         cur[0] + ((avail[0] - sw) * 0.5).max(0.0),
@@ -539,15 +576,15 @@ fn render_centered_not_installed(ui: &Ui<'_>, installing: bool) {
     ui.text_colored(COLOR_TEXT_MUTED, sub);
     ui.dummy([0.0, 8.0]);
 
-    let row_w = if installing { 170.0 } else { 195.0 };
+    let row_w = if installing { 175.0 } else { 205.0 };
     ui.set_cursor_pos([
         cur[0] + ((avail[0] - row_w) * 0.5).max(0.0),
         ui.cursor_pos()[1],
     ]);
     if installing {
-        render_busy_pill(ui, "##install_ei_busy", "Installing GW2EICLI...");
+        render_busy_pill(ui, "##install_ei_busy", "Installing Elite Insights...");
     } else {
-        if accent_button(ui, "Install GW2EICLI") {
+        if accent_button(ui, "Install Elite Insights") {
             send_command(EngineCommand::InstallOrUpdateEi);
         }
         ui.same_line_with_spacing(0.0, 6.0);
@@ -622,7 +659,7 @@ fn render_centered_launch_failed(ui: &Ui<'_>, details: &str) {
     let cur = ui.cursor_pos();
     ui.set_cursor_pos([cur[0], cur[1] + ((avail[1] - 80.0) * 0.40).max(16.0)]);
 
-    let title = "GW2EICLI launch failed";
+    let title = "Elite Insights failed to start";
     let tw = ui.calc_text_size(title)[0];
     ui.set_cursor_pos([
         cur[0] + ((avail[0] - tw) * 0.5).max(0.0),
@@ -750,7 +787,14 @@ fn render_wrapped_phase_row(
     }
 }
 
-fn render_summary_tabs(ui: &Ui<'_>, selected_tab: &mut SummaryTab) {
+fn render_summary_tabs(
+    ui: &Ui<'_>,
+    selected_tab: &mut SummaryTab,
+    death_count: usize,
+    boons_use_active: &mut bool,
+    deaths_only: &mut bool,
+) {
+    let row_right = ui.cursor_screen_pos()[0] + ui.content_region_avail()[0];
     if underline_tab(
         ui,
         "tab_dps",
@@ -764,12 +808,67 @@ fn render_summary_tabs(ui: &Ui<'_>, selected_tab: &mut SummaryTab) {
         *selected_tab = SummaryTab::Boons;
     }
     ui.same_line_with_spacing(0.0, 2.0);
+    let deaths_label = if death_count > 0 {
+        format!("Deaths ({death_count})")
+    } else {
+        "Deaths".to_owned()
+    };
     if underline_tab(
         ui,
         "tab_deaths",
-        "Deaths & Mechanics",
+        &deaths_label,
         *selected_tab == SummaryTab::Deaths,
     ) {
         *selected_tab = SummaryTab::Deaths;
+    }
+    ui.same_line_with_spacing(0.0, 2.0);
+    if underline_tab(
+        ui,
+        "tab_mechanics",
+        "Mechanics",
+        *selected_tab == SummaryTab::Mechanics,
+    ) {
+        *selected_tab = SummaryTab::Mechanics;
+    }
+
+    match *selected_tab {
+        SummaryTab::Boons => {
+            let toggle_w = segmented_toggle_pair_width(ui, "Active", "Total");
+            let remaining = row_right - ui.item_rect_max()[0];
+            if remaining >= toggle_w + 8.0 {
+                align_right_on_same_line(ui, toggle_w, 8.0);
+            }
+            let _ = segmented_toggle_pair(
+                ui,
+                "##boons_active",
+                "Active",
+                "Uptime while alive",
+                "##boons_total",
+                "Total",
+                "Uptime over full phase",
+                boons_use_active,
+            );
+        }
+        SummaryTab::Deaths => {
+            let toggle_w = segmented_toggle_pair_width(ui, "All", "Deaths only");
+            let remaining = row_right - ui.item_rect_max()[0];
+            if remaining >= toggle_w + 8.0 {
+                align_right_on_same_line(ui, toggle_w, 8.0);
+            }
+            let mut show_all = !*deaths_only;
+            if segmented_toggle_pair(
+                ui,
+                "##inc_all",
+                "All",
+                "Show downs and deaths",
+                "##inc_deaths",
+                "Deaths only",
+                "Hide rallied downs",
+                &mut show_all,
+            ) {
+                *deaths_only = !show_all;
+            }
+        }
+        SummaryTab::Dps | SummaryTab::Mechanics => {}
     }
 }

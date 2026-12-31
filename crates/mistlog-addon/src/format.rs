@@ -1,6 +1,12 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
-use mistlog_core::{CachedOutcome, LogTimestamp, PhaseSummary};
+use mistlog_core::{
+    CachedOutcome, CorrelatedMechanic, DeathEvent, DeathHit, LogTimestamp, MechanicSeverity,
+    PhaseSummary,
+};
+
+use crate::textures::BoonIcon;
 
 pub fn format_compact_time(ts: Option<LogTimestamp>, modified_unix_secs: u64) -> String {
     if let Some(t) = ts {
@@ -190,6 +196,269 @@ pub fn compute_phase_rows(phases: &[PhaseSummary], selected_idx: usize) -> Phase
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoonThreshold {
+    Ok,
+    Warn,
+    Low,
+}
+
+/// Evaluates warning/critical uptime thresholds for key raid boons.
+/// Utility boons always return [`BoonThreshold::Ok`].
+pub fn boon_threshold(boon: BoonIcon, value: f32) -> BoonThreshold {
+    let v = if value.is_finite() { value } else { 0.0 };
+    match boon {
+        BoonIcon::Quickness | BoonIcon::Alacrity => {
+            if v < 75.0 {
+                BoonThreshold::Low
+            } else if v < 90.0 {
+                BoonThreshold::Warn
+            } else {
+                BoonThreshold::Ok
+            }
+        }
+        BoonIcon::Might => {
+            if v < 18.0 {
+                BoonThreshold::Low
+            } else if v < 22.0 {
+                BoonThreshold::Warn
+            } else {
+                BoonThreshold::Ok
+            }
+        }
+        BoonIcon::Fury | BoonIcon::Protection => {
+            if v < 70.0 {
+                BoonThreshold::Low
+            } else if v < 85.0 {
+                BoonThreshold::Warn
+            } else {
+                BoonThreshold::Ok
+            }
+        }
+        BoonIcon::Stability
+        | BoonIcon::Aegis
+        | BoonIcon::Regeneration
+        | BoonIcon::Vigor
+        | BoonIcon::Resolution
+        | BoonIcon::Swiftness
+        | BoonIcon::Resistance => BoonThreshold::Ok,
+    }
+}
+
+/// Formats a duration boon (`0.0..=100.0` %) as a compact integer percentage (e.g. `99%`).
+pub fn format_boon_percent(value: f32) -> String {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{clamped:.0}%")
+}
+
+/// Formats a stacking boon (`Might`, `Stability`) to one decimal place (e.g. `24.8`).
+pub fn format_boon_stacks(value: f32) -> String {
+    let clamped = if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    };
+    format!("{clamped:.1}")
+}
+
+/// Formats a boon value with one decimal place for hover tooltips.
+pub fn format_boon_exact(boon: BoonIcon, value: f32) -> String {
+    if boon.is_stacking() {
+        format_boon_stacks(value)
+    } else {
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        format!("{clamped:.1}%")
+    }
+}
+
+/// Formats signed millisecond deltas to tenths of a second (e.g. `"-4.5s"`, `"0.0s"`, `"+1.2s"`).
+pub fn format_relative_ms(relative_ms: i64) -> String {
+    let tenths = relative_ms / 100;
+    let abs_tenths = tenths.unsigned_abs();
+    let secs = abs_tenths / 10;
+    let frac = abs_tenths % 10;
+    match tenths.cmp(&0) {
+        std::cmp::Ordering::Less => format!("-{secs}.{frac}s"),
+        std::cmp::Ordering::Greater => format!("+{secs}.{frac}s"),
+        std::cmp::Ordering::Equal => "0.0s".to_owned(),
+    }
+}
+
+/// Collapses consecutive timestamps within `2_000` ms of a burst start into `mm:ss` or
+/// `mm:ss (xN)`, formatting up to `max_shown` bursts with `", +{rem}"` on truncation.
+pub fn format_collapsed_timestamps(times_ms: &[i64], max_shown: usize) -> String {
+    if times_ms.is_empty() || max_shown == 0 {
+        return String::new();
+    }
+    let mut sorted: Vec<i64> = times_ms.to_vec();
+    sorted.sort_unstable();
+
+    let mut bursts: Vec<(i64, usize)> = Vec::new();
+    for t in sorted {
+        if let Some((start, count)) = bursts.last_mut()
+            && t.saturating_sub(*start) <= 2_000
+        {
+            *count = count.saturating_add(1);
+        } else {
+            bursts.push((t, 1));
+        }
+    }
+
+    let shown = bursts.len().min(max_shown);
+    let mut parts: Vec<String> = Vec::with_capacity(shown);
+    for &(start, count) in bursts.iter().take(shown) {
+        let ms = u64::try_from(start.max(0)).unwrap_or(0);
+        let ts = format_duration_mmss(ms);
+        if count > 1 {
+            parts.push(format!("{ts} (x{count})"));
+        } else {
+            parts.push(ts);
+        }
+    }
+    let mut out = parts.join(", ");
+    if bursts.len() > shown {
+        let rem = bursts.len() - shown;
+        let _ = write!(out, ", +{rem}");
+    }
+    out
+}
+
+/// Compares two strings ASCII case-insensitively without heap allocation.
+pub fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.bytes().map(|c| c.to_ascii_lowercase());
+    let bb = b.bytes().map(|c| c.to_ascii_lowercase());
+    ab.cmp(bb)
+}
+
+/// Formats a single death recap hit as `Skill (dmg)` or `Skill [Condi] (dmg)`, omitting `(0)`
+/// for zero-damage triggers or instakills.
+pub fn format_death_hit_label(hit: &DeathHit) -> String {
+    let raw_dmg = u64::from(hit.damage.unsigned_abs());
+    match (hit.indirect, raw_dmg) {
+        (true, 0) => format!("{} [Condi]", hit.skill_name),
+        (false, 0) => hit.skill_name.clone(),
+        (true, d) => format!("{} [Condi] ({})", hit.skill_name, format_u64_thousands(d)),
+        (false, d) => format!("{} ({})", hit.skill_name, format_u64_thousands(d)),
+    }
+}
+
+fn pick_primary_hit(hits: &[DeathHit]) -> Option<&DeathHit> {
+    hits.iter()
+        .filter(|h| h.damage != 0)
+        .max_by_key(|h| (h.time_ms, h.damage.unsigned_abs()))
+        .or_else(|| hits.iter().max_by_key(|h| h.time_ms))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollapsedMechanic {
+    pub full_name: String,
+    pub severity: MechanicSeverity,
+    pub time_ms: i64,
+    pub delta_ms: i64,
+    pub hit_count: usize,
+}
+
+/// Keeps only `Critical` / `High` (`Sev0` / `Sev1`) mechanics within `[min_delta_ms, max_delta_ms]`,
+/// deduplicated by readable `full_name` with hit counts and closest-to-zero timing.
+pub fn filter_causal_mechanics(
+    nearby: &[CorrelatedMechanic],
+    min_delta_ms: i64,
+    max_delta_ms: i64,
+) -> Vec<CollapsedMechanic> {
+    filter_mechanics_by_severity(nearby, MechanicSeverity::High, min_delta_ms, max_delta_ms)
+}
+
+fn filter_mechanics_by_severity(
+    nearby: &[CorrelatedMechanic],
+    max_severity: MechanicSeverity,
+    min_delta_ms: i64,
+    max_delta_ms: i64,
+) -> Vec<CollapsedMechanic> {
+    let mut out: Vec<CollapsedMechanic> = Vec::new();
+    for mech in nearby {
+        if mech.severity > max_severity
+            || mech.delta_ms < min_delta_ms
+            || mech.delta_ms > max_delta_ms
+        {
+            continue;
+        }
+        let display = if mech.full_name.trim().is_empty() {
+            mech.name.trim()
+        } else {
+            mech.full_name.trim()
+        };
+        if let Some(existing) = out.iter_mut().find(|e| e.full_name == display) {
+            existing.hit_count = existing.hit_count.saturating_add(1);
+            if mech.delta_ms.unsigned_abs() < existing.delta_ms.unsigned_abs() {
+                existing.delta_ms = mech.delta_ms;
+                existing.time_ms = mech.time_ms;
+            }
+            if mech.severity < existing.severity {
+                existing.severity = mech.severity;
+            }
+        } else {
+            out.push(CollapsedMechanic {
+                full_name: display.to_owned(),
+                severity: mech.severity,
+                time_ms: mech.time_ms,
+                delta_ms: mech.delta_ms,
+                hit_count: 1,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.delta_ms.unsigned_abs().cmp(&b.delta_ms.unsigned_abs()))
+            .then_with(|| a.full_name.cmp(&b.full_name))
+    });
+    out
+}
+
+/// Formats the collapsed `Likely cause` cell: uses `deathRecap` ground truth for deaths
+/// (preferring positive-damage hits over trailing zero-damage triggers), otherwise up to 2
+/// deduplicated `Critical`/`High` (falling back to `Medium`) mechanic `full_name`s in
+/// `-2.5s..=+0.2s`.
+pub fn format_likely_cause(nearby: &[CorrelatedMechanic], death: Option<&DeathEvent>) -> String {
+    if let Some(d) = death
+        && let Some(hit) = pick_primary_hit(&d.to_down).or_else(|| pick_primary_hit(&d.to_kill))
+    {
+        return format_death_hit_label(hit);
+    }
+
+    let lethal = filter_mechanics_by_severity(nearby, MechanicSeverity::High, -2_500, 200);
+    let causal = if lethal.is_empty() {
+        filter_mechanics_by_severity(nearby, MechanicSeverity::Medium, -2_500, 200)
+    } else {
+        lethal
+    };
+
+    if !causal.is_empty() {
+        let shown = causal.len().min(2);
+        let mut parts: Vec<&str> = Vec::with_capacity(shown);
+        for item in causal.iter().take(shown) {
+            parts.push(&item.full_name);
+        }
+        let mut out = parts.join(", ");
+        if causal.len() > shown {
+            let rem = causal.len() - shown;
+            let _ = write!(out, ", +{rem}");
+        }
+        return out;
+    }
+
+    "-".to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use mistlog_core::EncounterMode;
@@ -361,5 +630,258 @@ mod tests {
         assert_eq!(fb_rows.row1, vec![0, 1, 3]);
         assert_eq!(fb_rows.row2, [] as [usize; 0]);
         assert_eq!(fb_rows.active_row1, 3);
+    }
+
+    #[test]
+    fn formats_boon_values_and_clamps_invalid_inputs() {
+        assert_eq!(format_boon_percent(99.4), "99%");
+        assert_eq!(format_boon_percent(99.6), "100%");
+        assert_eq!(format_boon_percent(120.0), "100%");
+        assert_eq!(format_boon_percent(-5.0), "0%");
+        assert_eq!(format_boon_percent(f32::NAN), "0%");
+        assert_eq!(format_boon_percent(f32::INFINITY), "0%");
+
+        assert_eq!(format_boon_stacks(24.76), "24.8");
+        assert_eq!(format_boon_stacks(-1.0), "0.0");
+        assert_eq!(format_boon_stacks(f32::NAN), "0.0");
+
+        assert_eq!(format_boon_exact(BoonIcon::Quickness, 94.64), "94.6%");
+        assert_eq!(format_boon_exact(BoonIcon::Quickness, 105.0), "100.0%");
+        assert_eq!(format_boon_exact(BoonIcon::Might, 24.76), "24.8");
+        assert_eq!(format_boon_exact(BoonIcon::Stability, f32::NAN), "0.0");
+    }
+
+    #[test]
+    fn evaluates_boon_thresholds_at_all_boundaries() {
+        for boon in [BoonIcon::Quickness, BoonIcon::Alacrity] {
+            assert_eq!(boon_threshold(boon, f32::NAN), BoonThreshold::Low);
+            assert_eq!(boon_threshold(boon, 74.9), BoonThreshold::Low);
+            assert_eq!(boon_threshold(boon, 75.0), BoonThreshold::Warn);
+            assert_eq!(boon_threshold(boon, 89.9), BoonThreshold::Warn);
+            assert_eq!(boon_threshold(boon, 90.0), BoonThreshold::Ok);
+        }
+
+        assert_eq!(boon_threshold(BoonIcon::Might, 17.9), BoonThreshold::Low);
+        assert_eq!(boon_threshold(BoonIcon::Might, 18.0), BoonThreshold::Warn);
+        assert_eq!(boon_threshold(BoonIcon::Might, 21.9), BoonThreshold::Warn);
+        assert_eq!(boon_threshold(BoonIcon::Might, 22.0), BoonThreshold::Ok);
+
+        for boon in [BoonIcon::Fury, BoonIcon::Protection] {
+            assert_eq!(boon_threshold(boon, 69.9), BoonThreshold::Low);
+            assert_eq!(boon_threshold(boon, 70.0), BoonThreshold::Warn);
+            assert_eq!(boon_threshold(boon, 84.9), BoonThreshold::Warn);
+            assert_eq!(boon_threshold(boon, 85.0), BoonThreshold::Ok);
+        }
+
+        for boon in [
+            BoonIcon::Stability,
+            BoonIcon::Aegis,
+            BoonIcon::Regeneration,
+            BoonIcon::Vigor,
+            BoonIcon::Resolution,
+            BoonIcon::Swiftness,
+            BoonIcon::Resistance,
+        ] {
+            assert_eq!(boon_threshold(boon, 0.0), BoonThreshold::Ok);
+            assert_eq!(boon_threshold(boon, f32::NAN), BoonThreshold::Ok);
+        }
+    }
+
+    #[test]
+    fn formats_relative_times_collapsed_bursts_and_death_hits() {
+        assert_eq!(format_relative_ms(-4_500), "-4.5s");
+        assert_eq!(format_relative_ms(-99), "0.0s");
+        assert_eq!(format_relative_ms(0), "0.0s");
+        assert_eq!(format_relative_ms(1_250), "+1.2s");
+
+        assert_eq!(format_collapsed_timestamps(&[], 5), "");
+        assert_eq!(format_collapsed_timestamps(&[42_000, 75_000], 0), "");
+        assert_eq!(
+            format_collapsed_timestamps(&[333_000, 333_100, 334_500, 340_000], 5),
+            "5:33 (x3), 5:40"
+        );
+        assert_eq!(
+            format_collapsed_timestamps(&[10_000, 20_000, 30_000, 40_000], 2),
+            "0:10, 0:20, +2"
+        );
+
+        let direct = DeathHit {
+            time_ms: 10_000,
+            relative_ms: -2_000,
+            skill_id: 1,
+            skill_name: "Slam".to_owned(),
+            indirect: false,
+            source: "Boss".to_owned(),
+            damage: 18_500,
+        };
+        let condi = DeathHit {
+            indirect: true,
+            skill_name: "Burning".to_owned(),
+            damage: 1_200,
+            ..direct.clone()
+        };
+        assert_eq!(format_death_hit_label(&direct), "Slam (18,500)");
+        assert_eq!(format_death_hit_label(&condi), "Burning [Condi] (1,200)");
+    }
+
+    #[test]
+    fn filters_causal_mechanics_and_formats_likely_cause() {
+        let mechs = vec![
+            CorrelatedMechanic {
+                name: "Miss.Alac".to_owned(),
+                full_name: "Missed Alacrity".to_owned(),
+                severity: MechanicSeverity::Informational,
+                time_ms: 9_800,
+                delta_ms: -200,
+            },
+            CorrelatedMechanic {
+                name: "Orb Push".to_owned(),
+                full_name: "Orb Push".to_owned(),
+                severity: MechanicSeverity::Low,
+                time_ms: 9_900,
+                delta_ms: -100,
+            },
+            CorrelatedMechanic {
+                name: "Spread.H".to_owned(),
+                full_name: "Targeted Expulsion (Spread)".to_owned(),
+                severity: MechanicSeverity::High,
+                time_ms: 10_000,
+                delta_ms: 0,
+            },
+            CorrelatedMechanic {
+                name: "Grav.Cru.H".to_owned(),
+                full_name: "Gravity Crush".to_owned(),
+                severity: MechanicSeverity::Critical,
+                time_ms: 8_400,
+                delta_ms: -1_600,
+            },
+            CorrelatedMechanic {
+                name: "Grav.Cru.H".to_owned(),
+                full_name: "Gravity Crush".to_owned(),
+                severity: MechanicSeverity::Critical,
+                time_ms: 9_200,
+                delta_ms: -800,
+            },
+            CorrelatedMechanic {
+                name: "Late.H".to_owned(),
+                full_name: "Post Down Hit".to_owned(),
+                severity: MechanicSeverity::Critical,
+                time_ms: 11_800,
+                delta_ms: 1_800,
+            },
+        ];
+
+        let causal = filter_causal_mechanics(&mechs, -2_500, 200);
+        assert_eq!(causal.len(), 2);
+        assert_eq!(causal[0].full_name, "Gravity Crush");
+        assert_eq!(causal[0].hit_count, 2);
+        assert_eq!(causal[0].delta_ms, -800);
+        assert_eq!(causal[1].full_name, "Targeted Expulsion (Spread)");
+
+        assert_eq!(
+            format_likely_cause(&mechs, None),
+            "Gravity Crush, Targeted Expulsion (Spread)"
+        );
+
+        let death = DeathEvent {
+            player_index: 0,
+            death_time_ms: 12_000,
+            to_down: vec![
+                DeathHit {
+                    time_ms: 11_800,
+                    relative_ms: -200,
+                    skill_id: 10,
+                    skill_name: "Void Explosion".to_owned(),
+                    indirect: false,
+                    source: "Boss".to_owned(),
+                    damage: 18_400,
+                },
+                DeathHit {
+                    time_ms: 10_200,
+                    relative_ms: -1_800,
+                    skill_id: 9,
+                    skill_name: "Earlier Chip".to_owned(),
+                    indirect: false,
+                    source: "Boss".to_owned(),
+                    damage: 900,
+                },
+            ],
+            to_kill: Vec::new(),
+        };
+        assert_eq!(
+            format_likely_cause(&mechs, Some(&death)),
+            "Void Explosion (18,400)"
+        );
+
+        assert_eq!(format_likely_cause(&mechs[..2], None), "-");
+
+        let medium_only = vec![CorrelatedMechanic {
+            name: "Shock".to_owned(),
+            full_name: "Shockwave".to_owned(),
+            severity: MechanicSeverity::Medium,
+            time_ms: 9_500,
+            delta_ms: -500,
+        }];
+        assert_eq!(format_likely_cause(&medium_only, None), "Shockwave");
+    }
+
+    #[test]
+    fn likely_cause_prefers_damaging_hit_over_zero_damage_trigger_and_omits_zero_suffix() {
+        let death_with_zero_tail = DeathEvent {
+            player_index: 0,
+            death_time_ms: 348_000,
+            to_down: vec![
+                DeathHit {
+                    time_ms: 347_950,
+                    relative_ms: -50,
+                    skill_id: 1,
+                    skill_name: "Swarm of Mordremoth".to_owned(),
+                    indirect: false,
+                    source: "Heart 2".to_owned(),
+                    damage: 21_893,
+                },
+                DeathHit {
+                    time_ms: 348_000,
+                    relative_ms: 0,
+                    skill_id: 2,
+                    skill_name: "Gravity Crush".to_owned(),
+                    indirect: false,
+                    source: "Dragonvoid".to_owned(),
+                    damage: 0,
+                },
+            ],
+            to_kill: Vec::new(),
+        };
+        assert_eq!(
+            format_likely_cause(&[], Some(&death_with_zero_tail)),
+            "Swarm of Mordremoth (21,893)"
+        );
+
+        let pure_zero_wipe = DeathEvent {
+            player_index: 0,
+            death_time_ms: 361_000,
+            to_down: Vec::new(),
+            to_kill: vec![DeathHit {
+                time_ms: 361_000,
+                relative_ms: 0,
+                skill_id: 3,
+                skill_name: "Void Discharge".to_owned(),
+                indirect: false,
+                source: "Dragonvoid".to_owned(),
+                damage: 0,
+            }],
+        };
+        assert_eq!(
+            format_likely_cause(&[], Some(&pure_zero_wipe)),
+            "Void Discharge"
+        );
+        assert_eq!(
+            cmp_ascii_case_insensitive("alpha", "BETA"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_ascii_case_insensitive("Gamma", "gamma"),
+            std::cmp::Ordering::Equal
+        );
     }
 }

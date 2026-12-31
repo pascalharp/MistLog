@@ -4,7 +4,7 @@ use nexus::imgui::{
     TableSortDirection, Ui,
 };
 
-use crate::format::format_u64_thousands;
+use crate::format::{cmp_ascii_case_insensitive, format_u64_thousands};
 use crate::textures::profession_texture;
 use crate::ui::widgets::{
     COLOR_TEXT_MUTED, render_table_text_centered, render_table_text_right,
@@ -87,6 +87,7 @@ pub fn render_dps_tab(
     let mut flags = TableFlags::SORTABLE
         | TableFlags::RESIZABLE
         | TableFlags::BORDERS_INNER_H
+        | TableFlags::NO_BORDERS_IN_BODY
         | TableFlags::SCROLL_Y;
     if !show_dps_bars {
         flags |= TableFlags::ROW_BG;
@@ -116,9 +117,15 @@ pub fn render_dps_tab(
         let pb = report.players.get(b.player_index);
         let ord = match sort_col {
             DPS_COL_SUB => pa.map(|p| p.group).cmp(&pb.map(|p| p.group)),
-            DPS_COL_PLAYER => pa
-                .map(|p| display_player_name(p, show_account_names).to_ascii_lowercase())
-                .cmp(&pb.map(|p| display_player_name(p, show_account_names).to_ascii_lowercase())),
+            DPS_COL_PLAYER => match (pa, pb) {
+                (Some(a_p), Some(b_p)) => cmp_ascii_case_insensitive(
+                    display_player_name(a_p, show_account_names),
+                    display_player_name(b_p, show_account_names),
+                ),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
             DPS_COL_CLEAVE => a.all_dps.cmp(&b.all_dps),
             DPS_COL_BREAKBAR => {
                 breakbar_value(a, targetless).total_cmp(&breakbar_value(b, targetless))

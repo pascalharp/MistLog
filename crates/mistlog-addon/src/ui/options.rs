@@ -11,7 +11,7 @@ use crate::state::{
     toggle_main, undock_summary, with_snapshot_try_read,
 };
 use crate::ui::widgets::{
-    COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line,
+    COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line, danger_button,
     disabled_button_with_tooltip, help_marker, section_header, status_dot,
 };
 
@@ -27,6 +27,8 @@ struct OptionsInputState {
     cache_max_entries: i32,
     cache_max_mb: i32,
     html_cache_max_mb: i32,
+    confirm_clear_reports: bool,
+    confirm_clear_html: bool,
     copied_until: Option<Instant>,
     shell_error: Option<String>,
 }
@@ -43,6 +45,8 @@ impl OptionsInputState {
             cache_max_entries: 200,
             cache_max_mb: 100,
             html_cache_max_mb: 500,
+            confirm_clear_reports: false,
+            confirm_clear_html: false,
             copied_until: None,
             shell_error: None,
         }
@@ -132,6 +136,9 @@ pub fn render_options_panel(ui: &Ui<'_>, show_window_shortcuts: bool) {
         }
 
         render_header_bar(ui, snap, show_window_shortcuts);
+        if let Some(err) = &snap.config_error {
+            ui.text_colored(COLOR_WIPE, err);
+        }
         ui.separator();
 
         render_status_and_folders(ui, snap, state);
@@ -378,9 +385,45 @@ fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsIn
         &mut next.auto_parse_new_logs,
     );
 
+    changed |= ui.checkbox(
+        "Parse older logs automatically when clicked",
+        &mut next.parse_on_select,
+    );
+
+    changed |= ui.checkbox(
+        "Parse unparsed backlog while idle",
+        &mut next.auto_parse_backlog,
+    );
+    ui.same_line_with_spacing(0.0, 16.0);
+    ui.text_colored(COLOR_TEXT_MUTED, "Max per scan:");
+    ui.same_line_with_spacing(0.0, 6.0);
+    if auto_save_int(
+        ui,
+        "##max_backlog_count",
+        105.0,
+        &mut state.max_backlog_parse_count,
+        25,
+        50,
+        0,
+    ) {
+        next.max_backlog_parse_count = i32_to_usize(state.max_backlog_parse_count);
+        changed = true;
+    }
+    help_marker(
+        ui,
+        "Maximum unparsed logs processed in the background per scan. Set to 0 for no limit.",
+    );
+
+    let filters_active = next.auto_parse_new_logs || next.auto_parse_backlog;
     ui.indent_by(20.0);
-    ui.text_colored(COLOR_TEXT_MUTED, "Categories:");
-    ui.same_line_with_spacing(0.0, 8.0);
+    if filters_active {
+        ui.text_colored(
+            COLOR_TEXT_MUTED,
+            "Auto-parse filters (new pulls & idle backlog):",
+        );
+    } else {
+        ui.text_disabled("Auto-parse filters (new pulls & idle backlog):");
+    }
 
     let cats = &mut next.auto_parse_categories;
     let mut raids_and_strikes = cats.raids || cats.strikes;
@@ -418,35 +461,6 @@ fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsIn
     ui.text("MB");
     help_marker(ui, "Set to 0 for no limit");
     ui.unindent_by(20.0);
-
-    changed |= ui.checkbox(
-        "Parse older logs automatically when clicked",
-        &mut next.parse_on_select,
-    );
-
-    changed |= ui.checkbox(
-        "Parse unparsed backlog while idle",
-        &mut next.auto_parse_backlog,
-    );
-    ui.same_line_with_spacing(0.0, 16.0);
-    ui.text_colored(COLOR_TEXT_MUTED, "Max per scan:");
-    ui.same_line_with_spacing(0.0, 6.0);
-    if auto_save_int(
-        ui,
-        "##max_backlog_count",
-        105.0,
-        &mut state.max_backlog_parse_count,
-        25,
-        50,
-        0,
-    ) {
-        next.max_backlog_parse_count = i32_to_usize(state.max_backlog_parse_count);
-        changed = true;
-    }
-    help_marker(
-        ui,
-        "Maximum unparsed logs processed in the background per scan. Set to 0 for no limit.",
-    );
 
     if changed {
         send_if_changed(cfg, next);
@@ -514,7 +528,7 @@ fn render_storage_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut 
     ui.table_setup_column_with(TableColumnSetup {
         name: "Action",
         flags: TableColumnFlags::WIDTH_FIXED,
-        init_width_or_weight: 100.0,
+        init_width_or_weight: 152.0,
         ..TableColumnSetup::new("Action")
     });
 
@@ -544,7 +558,7 @@ fn render_storage_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut 
     ui.text("MB");
     help_marker(ui, "Set to 0 for no limit");
     ui.table_next_column();
-    if ui.button("Clear Cache##clear_reports") {
+    if render_confirm_clear_button(ui, "clear_reports", &mut state.confirm_clear_reports) {
         send_command(EngineCommand::ClearReportCache);
     }
 
@@ -575,9 +589,25 @@ fn render_storage_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut 
     ui.text("MB");
     help_marker(ui, "Set to 0 for no limit");
     ui.table_next_column();
-    if ui.button("Clear Cache##clear_html") {
+    if render_confirm_clear_button(ui, "clear_html", &mut state.confirm_clear_html) {
         send_command(EngineCommand::ClearHtmlCache);
     }
+}
+
+fn render_confirm_clear_button(ui: &Ui<'_>, tag: &str, confirming: &mut bool) -> bool {
+    if *confirming {
+        if danger_button(ui, &format!("Confirm##{tag}")) {
+            *confirming = false;
+            return true;
+        }
+        ui.same_line_with_spacing(0.0, 4.0);
+        if ui.button(format!("Cancel##{tag}")) {
+            *confirming = false;
+        }
+    } else if ui.button(format!("Clear Cache##{tag}")) {
+        *confirming = true;
+    }
+    false
 }
 
 fn render_advanced_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsInputState) {

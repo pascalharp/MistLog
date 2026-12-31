@@ -88,6 +88,7 @@ pub struct UiSnapshot {
     pub parse_in_progress: Option<String>,
     pub parse_error: Option<String>,
     pub delete_error: Option<String>,
+    pub config_error: Option<String>,
     pub html_generating: bool,
     pub html_generating_key: Option<CacheKey>,
     pub batch_progress: Option<(usize, usize)>,
@@ -119,6 +120,7 @@ impl UiSnapshot {
             parse_in_progress: None,
             parse_error: None,
             delete_error: None,
+            config_error: None,
             html_generating: false,
             html_generating_key: None,
             batch_progress: None,
@@ -739,7 +741,8 @@ impl EngineContext {
                 snap.parsing_key = None;
                 snap.parse_in_progress = None;
                 snap.parse_error = Some(
-                    "GW2EICLI is not ready. Configure or install it in Nexus Options.".to_owned(),
+                    "Elite Insights is not ready. Install or verify it in MistLog Settings."
+                        .to_owned(),
                 );
             });
             return;
@@ -841,7 +844,7 @@ impl EngineContext {
 
     fn dispatch_single_item(&mut self, item: WorkItem) {
         let Some(executable) = ei_executable_from_status(self.ei_status.as_ref()) else {
-            let msg = "GW2EICLI is not ready. Configure or install it in Nexus Options.";
+            let msg = "Elite Insights is not ready. Install or verify it in MistLog Settings.";
             if item.is_html() {
                 update_snapshot(&self.snapshot, |snap| {
                     snap.html_generating = false;
@@ -1326,7 +1329,7 @@ impl EngineContext {
             if auto_select {
                 update_snapshot(&self.snapshot, |snap| {
                     snap.parse_error = Some(
-                        "GW2EICLI is not ready. Install or configure it in Nexus Options."
+                        "Elite Insights is not ready. Install or verify it in MistLog Settings."
                             .to_owned(),
                     );
                 });
@@ -1350,7 +1353,7 @@ impl EngineContext {
             && job.priority == JobPriority::Low
             && job.key != key
         {
-            job.batch_keys.retain(|k| k != &key);
+            promote_from_batch_queue(&mut job.batch_keys, &mut self.batch_total, &key);
         }
         self.enqueue(WorkItem::Parse {
             key,
@@ -1502,14 +1505,23 @@ impl EngineContext {
         let cfg_to_save = new_cfg.clone();
         let save_res =
             tokio::task::spawn_blocking(move || cfg_to_save.save_to_path(&config_path)).await;
-        if let Ok(Err(err)) = save_res {
-            tracing::warn!(error = %err, "failed to save config.json");
-        }
+        let config_error = match save_res {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to save config.json");
+                Some(format!("Failed to save settings: {err}"))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "config save task panicked");
+                Some(format!("Failed to save settings: {err}"))
+            }
+        };
 
         self.config = new_cfg.clone();
         update_snapshot(&self.snapshot, |snap| {
             snap.config = new_cfg;
             snap.config_revision = snap.config_revision.saturating_add(1);
+            snap.config_error = config_error;
         });
 
         if (report_cache_changed || html_cache_changed)
@@ -2210,4 +2222,38 @@ pub extern "C-unwind" fn on_wnd_proc(
         return 0;
     }
     1
+}
+
+fn promote_from_batch_queue(
+    batch_keys: &mut VecDeque<CacheKey>,
+    batch_total: &mut usize,
+    promoted_key: &CacheKey,
+) {
+    let before = batch_keys.len();
+    batch_keys.retain(|k| k != promoted_key);
+    let removed = before.saturating_sub(batch_keys.len());
+    *batch_total = batch_total.saturating_sub(removed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promoting_in_flight_batch_member_keeps_batch_total_consistent() {
+        let k1 = CacheKey::from_parts("a.zevtc", 100, 1);
+        let k2 = CacheKey::from_parts("b.zevtc", 100, 2);
+        let mut batch_keys = VecDeque::from([k1, k2.clone()]);
+        let mut batch_total = 2usize;
+
+        promote_from_batch_queue(&mut batch_keys, &mut batch_total, &k2);
+        assert_eq!(batch_keys.len(), 1);
+        assert_eq!(batch_total, 1);
+
+        // Promoting a non-member is a no-op.
+        let missing = CacheKey::from_parts("c.zevtc", 100, 3);
+        promote_from_batch_queue(&mut batch_keys, &mut batch_total, &missing);
+        assert_eq!(batch_keys.len(), 1);
+        assert_eq!(batch_total, 1);
+    }
 }

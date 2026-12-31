@@ -10,12 +10,20 @@ use nexus::imgui::{
 use crate::format::{
     format_compact_time, format_duration_mmss, format_full_time, format_res_cell, outcome_sort_key,
 };
-use crate::state::{EngineCommand, UiSnapshot, is_settings_open, send_command, toggle_settings};
+use crate::state::{
+    EngineCommand, UiSnapshot, is_settings_open, is_summary_undocked, send_command, toggle_settings,
+};
 use crate::ui::widgets::{
     COLOR_ACCENT_HOVER, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WARN, COLOR_WIPE,
-    align_right_on_same_line, filter_pill, icon_button_gear, icon_button_refresh, render_spinner,
-    render_table_text_right, sortable_column_init_width, status_dot,
+    align_right_on_same_line, filter_pill, icon_button_dock, icon_button_gear, icon_button_refresh,
+    render_spinner, render_table_text_right, sortable_column_init_width, status_dot,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarAction {
+    None,
+    DockSummary,
+}
 
 const COL_TIME: usize = 0;
 const COL_BOSS: usize = 1;
@@ -56,6 +64,14 @@ impl SidebarState {
             | (u8::from(self.show_fractals) << 1)
             | (u8::from(self.show_wvw) << 2)
             | (u8::from(self.show_other) << 3)
+    }
+
+    fn any_filtered(&self) -> bool {
+        !(self.show_raids && self.show_fractals && self.show_wvw && self.show_other)
+    }
+
+    fn none_selected(&self) -> bool {
+        !(self.show_raids || self.show_fractals || self.show_wvw || self.show_other)
     }
 
     fn matches_category(&self, category: EncounterCategory) -> bool {
@@ -137,13 +153,13 @@ fn compare_entries(a: &ArchiveEntry, b: &ArchiveEntry, col: usize) -> Ordering {
     }
 }
 
-pub fn render_sidebar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
-    render_filter_bar(ui, state, snap);
+pub fn render_sidebar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) -> SidebarAction {
+    let action = render_filter_bar(ui, state, snap);
     ui.separator();
 
     if let Some(err) = &snap.logs_error {
         ui.text_colored(COLOR_WIPE, format!("Scan error: {err}"));
-        return;
+        return action;
     }
 
     if snap.archive_entries.is_empty() {
@@ -152,49 +168,73 @@ pub fn render_sidebar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) 
         } else {
             "Scanning ArcDPS logs directory..."
         });
-        return;
+        return action;
     }
 
     state.refresh_cache(&snap.archive_entries);
     if state.sorted_indices.is_empty() {
-        ui.text_disabled("No logs match the selected categories.");
-        return;
+        let _c = ui.push_style_color(StyleColor::Text, COLOR_TEXT_MUTED);
+        ui.text_wrapped(if state.none_selected() {
+            "Select at least one category to show logs."
+        } else {
+            "No logs match the selected categories."
+        });
+        return action;
     }
 
     render_log_table(ui, state, snap);
+    action
 }
 
-fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
-    let any_filtered =
-        !(state.show_raids && state.show_fractals && state.show_wvw && state.show_other);
+fn render_sidebar_icons(ui: &Ui<'_>, show_dock: bool) -> SidebarAction {
+    let mut action = SidebarAction::None;
+    if show_dock {
+        if icon_button_dock(
+            ui,
+            "##sidebar_dock_summary",
+            "Dock Encounter Summary back into main window",
+        ) {
+            action = SidebarAction::DockSummary;
+        }
+        ui.same_line_with_spacing(0.0, 4.0);
+    }
+    if icon_button_refresh(ui, "##rescan_logs", "Rescan logs folder") {
+        send_command(EngineCommand::RescanArchive);
+    }
+    ui.same_line_with_spacing(0.0, 4.0);
+    if icon_button_gear(
+        ui,
+        "##open_settings",
+        is_settings_open(),
+        "MistLog Settings",
+    ) {
+        toggle_settings();
+    }
+    action
+}
+
+fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) -> SidebarAction {
+    let mut action = SidebarAction::None;
 
     let row_right = ui.cursor_screen_pos()[0] + ui.content_region_avail()[0];
-    filter_pill(ui, "Raids & Strikes", &mut state.show_raids, any_filtered);
+    filter_pill(ui, "Raids & Strikes", &mut state.show_raids);
     ui.same_line_with_spacing(0.0, 4.0);
-    filter_pill(ui, "Fractals", &mut state.show_fractals, any_filtered);
+    filter_pill(ui, "Fractals", &mut state.show_fractals);
     ui.same_line_with_spacing(0.0, 4.0);
-    filter_pill(ui, "WvW", &mut state.show_wvw, any_filtered);
+    filter_pill(ui, "WvW", &mut state.show_wvw);
     ui.same_line_with_spacing(0.0, 4.0);
-    filter_pill(ui, "Other", &mut state.show_other, any_filtered);
+    filter_pill(ui, "Other", &mut state.show_other);
+    let any_filtered = state.any_filtered();
 
+    let show_dock = is_summary_undocked();
+    let icon_count = if show_dock { 3.0 } else { 2.0 };
     let icon_w = ui.frame_height();
-    let right_icons_w = icon_w * 2.0 + 4.0;
+    let right_icons_w = icon_w * icon_count + (icon_count - 1.0) * 4.0;
     let remaining_top_w = row_right - ui.item_rect_max()[0];
     let icons_on_top_row = remaining_top_w >= right_icons_w + 6.0;
     if icons_on_top_row {
         align_right_on_same_line(ui, right_icons_w, 4.0);
-        if icon_button_refresh(ui, "##rescan_logs", "Rescan logs folder") {
-            send_command(EngineCommand::RescanArchive);
-        }
-        ui.same_line_with_spacing(0.0, 4.0);
-        if icon_button_gear(
-            ui,
-            "##open_settings",
-            is_settings_open(),
-            "MistLog Settings",
-        ) {
-            toggle_settings();
-        }
+        action = render_sidebar_icons(ui, show_dock);
     }
 
     state.refresh_cache(&snap.archive_entries);
@@ -258,20 +298,10 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
             }
         }
         if !icons_on_top_row {
-            if icon_button_refresh(ui, "##rescan_logs", "Rescan logs folder") {
-                send_command(EngineCommand::RescanArchive);
-            }
-            ui.same_line_with_spacing(0.0, 4.0);
-            if icon_button_gear(
-                ui,
-                "##open_settings",
-                is_settings_open(),
-                "MistLog Settings",
-            ) {
-                toggle_settings();
-            }
+            action = render_sidebar_icons(ui, show_dock);
         }
     }
+    action
 }
 
 fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
@@ -283,6 +313,7 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
         | TableFlags::RESIZABLE
         | TableFlags::ROW_BG
         | TableFlags::BORDERS_INNER_H
+        | TableFlags::NO_BORDERS_IN_BODY
         | TableFlags::SCROLL_Y;
 
     let Some(_table) = ui.begin_table_with_flags("##mistlog_log_list", 4, flags) else {
@@ -469,4 +500,106 @@ fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
         "{}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}{pinned_line}",
         entry.boss_name, entry.category
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_CATEGORIES: [EncounterCategory; 7] = [
+        EncounterCategory::Raid,
+        EncounterCategory::Strike,
+        EncounterCategory::Fractal,
+        EncounterCategory::WvW,
+        EncounterCategory::Convergence,
+        EncounterCategory::Golem,
+        EncounterCategory::Other,
+    ];
+
+    #[test]
+    fn default_filters_select_all_categories() {
+        let state = SidebarState::default();
+        assert!(!state.any_filtered());
+        assert!(!state.none_selected());
+        assert_eq!(state.filter_mask(), 0b1111);
+        for category in ALL_CATEGORIES {
+            assert!(state.matches_category(category));
+        }
+    }
+
+    #[test]
+    fn unchecking_category_hides_only_matching_categories() {
+        let state = SidebarState {
+            show_raids: false,
+            ..Default::default()
+        };
+
+        assert!(state.any_filtered());
+        assert!(!state.none_selected());
+        assert!(!state.matches_category(EncounterCategory::Raid));
+        assert!(!state.matches_category(EncounterCategory::Strike));
+        assert!(state.matches_category(EncounterCategory::Fractal));
+        assert!(state.matches_category(EncounterCategory::WvW));
+        assert!(state.matches_category(EncounterCategory::Convergence));
+        assert!(state.matches_category(EncounterCategory::Golem));
+        assert!(state.matches_category(EncounterCategory::Other));
+    }
+
+    #[test]
+    fn single_selected_category_matches_only_that_group() {
+        let state = SidebarState {
+            show_raids: false,
+            show_fractals: true,
+            show_wvw: false,
+            show_other: false,
+            ..Default::default()
+        };
+
+        assert!(state.any_filtered());
+        assert!(!state.none_selected());
+        assert!(state.matches_category(EncounterCategory::Fractal));
+        assert!(!state.matches_category(EncounterCategory::Raid));
+        assert!(!state.matches_category(EncounterCategory::Strike));
+        assert!(!state.matches_category(EncounterCategory::WvW));
+        assert!(!state.matches_category(EncounterCategory::Convergence));
+        assert!(!state.matches_category(EncounterCategory::Golem));
+        assert!(!state.matches_category(EncounterCategory::Other));
+    }
+
+    #[test]
+    fn all_unselected_matches_nothing_and_flags_none_selected() {
+        let state = SidebarState {
+            show_raids: false,
+            show_fractals: false,
+            show_wvw: false,
+            show_other: false,
+            ..Default::default()
+        };
+
+        assert!(state.any_filtered());
+        assert!(state.none_selected());
+        assert_eq!(state.filter_mask(), 0);
+        for category in ALL_CATEGORIES {
+            assert!(!state.matches_category(category));
+        }
+    }
+
+    #[test]
+    fn reset_filters_reselects_all_categories() {
+        let mut state = SidebarState {
+            show_raids: false,
+            show_fractals: false,
+            show_wvw: false,
+            show_other: false,
+            ..Default::default()
+        };
+
+        state.reset_filters();
+        assert!(!state.any_filtered());
+        assert!(!state.none_selected());
+        assert_eq!(state.filter_mask(), 0b1111);
+        for category in ALL_CATEGORIES {
+            assert!(state.matches_category(category));
+        }
+    }
 }
