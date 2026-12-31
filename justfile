@@ -28,7 +28,7 @@ lint:
 test:
   cargo test --workspace {{locked}}
 
-# Run unit, binary, and integration tests via Wine on Unix
+# Run unit, binary, integration, and doc tests via Wine on Unix
 [unix]
 test:
   #!/usr/bin/env bash
@@ -42,7 +42,7 @@ test:
   mkdir -p "${WINEPREFIX}"
   export WINEDEBUG="${WINEDEBUG:--all}"
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
-  cargo xwin test --workspace --lib --bins --tests {{locked}} --config "target.x86_64-pc-windows-msvc.runner=['${wine_bin}']"
+  cargo xwin test --workspace {{locked}} --config "target.x86_64-pc-windows-msvc.runner=['${wine_bin}']"
 
 # Build release mistlog.dll
 build:
