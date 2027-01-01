@@ -35,6 +35,10 @@ pub enum EiConfMode {
         external_scripts_dir: Option<PathBuf>,
         memory_limit_mb: u64,
     },
+    WingmanUpload {
+        out_dir: PathBuf,
+        memory_limit_mb: u64,
+    },
 }
 
 /// Renders an upstream `GW2EICLI` `Key=Value` `.conf` file.
@@ -95,19 +99,54 @@ MemoryLimit={memory_limit_mb}\n",
                 out_dir.display()
             )
         }
+        EiConfMode::WingmanUpload {
+            out_dir,
+            memory_limit_mb,
+        } => {
+            format!(
+                "SaveOutHTML=false\n\
+SaveOutJSON=false\n\
+ParsePhases=true\n\
+ParseCombatReplay=true\n\
+ComputeDamageModifiers=true\n\
+Anonymous=false\n\
+DetailledWvW=false\n\
+SkipFailedTries=false\n\
+SaveAtOut=false\n\
+OutLocation={}\n\
+UploadToDPSReports=false\n\
+UploadToWingman=true\n\
+SingleThreaded=false\n\
+ParseMultipleLogs=false\n\
+MemoryLimit={memory_limit_mb}\n",
+                out_dir.display()
+            )
+        }
     }
 }
 
 /// Subset of upstream `GW2EIParserCLI`'s `ConsoleResultObject` printed after `"Processed - "`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ConsoleResultObject {
     pub file_name: String,
     pub parsed: bool,
     pub reason: String,
     pub status: String,
     pub generated_files: Vec<String>,
+    pub wingman_upload_tentative: bool,
+    pub wingman_upload_failed: bool,
+    pub wingman_upload_refused: bool,
     pub elapsed: u64,
+}
+
+/// Outcome of a direct `GW2EICLI` `UploadToWingman=true` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WingmanEiOutcome {
+    Uploaded,
+    Refused,
+    Failed(String),
 }
 
 /// Parses the last `"Processed - {...}"` JSON line emitted by `GW2EICLI` on stdout.
@@ -122,6 +161,7 @@ pub fn parse_processed_line(stdout: &str) -> Option<ConsoleResultObject> {
 #[derive(Debug, Clone)]
 pub struct EiRunner {
     executable: PathBuf,
+    dotnet_root: Option<PathBuf>,
     work_root: PathBuf,
     memory_limit_mb: u64,
     spawn_timeout: Duration,
@@ -166,6 +206,7 @@ impl EiRunner {
     pub fn new(executable: PathBuf, work_root: PathBuf, memory_limit_mb: u64) -> Self {
         Self {
             executable,
+            dotnet_root: None,
             work_root,
             memory_limit_mb,
             spawn_timeout: DEFAULT_SPAWN_TIMEOUT,
@@ -173,6 +214,14 @@ impl EiRunner {
             local_html_timeout: DEFAULT_LOCAL_HTML_TIMEOUT,
             semaphore: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// Sets an explicit `DOTNET_ROOT` (and `DOTNET_MULTILEVEL_LOOKUP=0`) for child `GW2EICLI`
+    /// invocations. Passing `None` uses the system `.NET` runtime.
+    #[must_use]
+    pub fn with_dotnet_root(mut self, dotnet_root: Option<PathBuf>) -> Self {
+        self.dotnet_root = dotnet_root;
+        self
     }
 
     /// Overrides the per-invocation timeouts for fast JSON and offline HTML runs.
@@ -246,26 +295,87 @@ impl EiRunner {
         result
     }
 
-    async fn create_temp_dir(&self) -> Result<PathBuf> {
-        let id = NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = self
-            .work_root
-            .join(format!("run-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .await
-            .map_err(|err| MistLogError::io_path(&dir, err))?;
-        Ok(dir)
+    /// Parses `log_path` with Wingman's required settings and uploads directly via `GW2EICLI`'s
+    /// built-in `UploadToWingman=true` pipeline (independent of `dps.report`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Cancelled`] if cancelled, [`MistLogError::IoPath`] on temp dir
+    /// errors, or [`MistLogError::EiProcessFailed`] if `GW2EICLI` fails to parse or exits
+    /// non-zero without a `"Processed - "` payload.
+    pub async fn upload_to_wingman(
+        &self,
+        log_path: &Path,
+        cancel: CancellationToken,
+    ) -> Result<WingmanEiOutcome> {
+        let conf_dir = self.create_temp_dir().await?;
+        let conf_path = conf_dir.join("wingman.conf");
+        let conf_text = render_conf(&EiConfMode::WingmanUpload {
+            out_dir: conf_dir.clone(),
+            memory_limit_mb: self.memory_limit_mb,
+        });
+        if let Err(err) = fs::write(&conf_path, conf_text).await {
+            let _ = fs::remove_dir_all(&conf_dir).await;
+            return Err(MistLogError::io_path(&conf_path, err));
+        }
+
+        let output = self
+            .spawn_and_collect_output(log_path, &conf_path, self.local_html_timeout, cancel)
+            .await;
+        let _ = fs::remove_dir_all(&conf_dir).await;
+        let (exit_status, stdout, stderr) = output?;
+
+        let Some(res) = parse_processed_line(&stdout) else {
+            if !exit_status.success() {
+                return Err(MistLogError::EiProcessFailed {
+                    exit_code: exit_status.code(),
+                    reason: "NonZeroExit".to_owned(),
+                    stderr: stderr.trim().to_owned(),
+                });
+            }
+            return Ok(WingmanEiOutcome::Failed(
+                "GW2EICLI did not emit a processed result".to_owned(),
+            ));
+        };
+
+        if !res.parsed {
+            return Err(MistLogError::EiProcessFailed {
+                exit_code: exit_status.code(),
+                reason: res.reason,
+                stderr: if stderr.trim().is_empty() {
+                    res.status
+                } else {
+                    stderr.trim().to_owned()
+                },
+            });
+        }
+
+        if res.wingman_upload_refused {
+            return Ok(WingmanEiOutcome::Refused);
+        }
+        if res.wingman_upload_failed {
+            let msg = if res.status.trim().is_empty() {
+                "Wingman upload failed".to_owned()
+            } else {
+                res.status.trim().to_owned()
+            };
+            return Ok(WingmanEiOutcome::Failed(msg));
+        }
+        if res.wingman_upload_tentative {
+            return Ok(WingmanEiOutcome::Uploaded);
+        }
+        Ok(WingmanEiOutcome::Failed(
+            "GW2EICLI did not attempt Wingman upload".to_owned(),
+        ))
     }
 
-    async fn run_once(
+    async fn spawn_and_collect_output(
         &self,
         log_path: &Path,
         conf_path: &Path,
-        out_dir: &Path,
-        expected_ext: &str,
         timeout: Duration,
         cancel: CancellationToken,
-    ) -> Result<RunArtifacts> {
+    ) -> Result<(std::process::ExitStatus, String, String)> {
         let _permit = tokio::select! {
             () = cancel.cancelled() => return Err(MistLogError::Cancelled),
             res = self.semaphore.acquire() => {
@@ -273,7 +383,7 @@ impl EiRunner {
             }
         };
 
-        let mut cmd = build_invocation_command(&self.executable);
+        let mut cmd = build_invocation_command(&self.executable, self.dotnet_root.as_deref());
         cmd.arg("-c")
             .arg(conf_path)
             .arg(log_path)
@@ -300,15 +410,41 @@ impl EiRunner {
             res = child.wait_with_output() => res?,
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok((output.status, stdout, stderr))
+    }
+
+    async fn create_temp_dir(&self) -> Result<PathBuf> {
+        let id = NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = self
+            .work_root
+            .join(format!("run-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .await
+            .map_err(|err| MistLogError::io_path(&dir, err))?;
+        Ok(dir)
+    }
+
+    async fn run_once(
+        &self,
+        log_path: &Path,
+        conf_path: &Path,
+        out_dir: &Path,
+        expected_ext: &str,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<RunArtifacts> {
+        let (exit_status, stdout, stderr) = self
+            .spawn_and_collect_output(log_path, conf_path, timeout, cancel)
+            .await?;
         let processed = parse_processed_line(&stdout);
 
         if let Some(ref res) = processed
             && !res.parsed
         {
             return Err(MistLogError::EiProcessFailed {
-                exit_code: output.status.code(),
+                exit_code: exit_status.code(),
                 reason: res.reason.clone(),
                 stderr: if stderr.trim().is_empty() {
                     res.status.clone()
@@ -318,9 +454,9 @@ impl EiRunner {
             });
         }
 
-        if !output.status.success() {
+        if !exit_status.success() {
             return Err(MistLogError::EiProcessFailed {
-                exit_code: output.status.code(),
+                exit_code: exit_status.code(),
                 reason: processed
                     .as_ref()
                     .map_or_else(|| "NonZeroExit".to_owned(), |r| r.reason.clone()),
@@ -388,7 +524,7 @@ impl EiRunner {
             .await
             .map_err(|err| MistLogError::io_path(&conf_path, err))?;
 
-        let mut cmd = build_invocation_command(&self.executable);
+        let mut cmd = build_invocation_command(&self.executable, self.dotnet_root.as_deref());
         cmd.arg("-c").arg(&conf_path);
         for path in log_paths {
             cmd.arg(path);
@@ -756,6 +892,36 @@ mod tests {
         assert!(!err.parsed);
         assert_eq!(err.reason, "FileContent");
         assert_eq!(err.status, "Too short");
+
+        let wm_stdout = concat!(
+            "Processed - {\"fileName\":\"wm.zevtc\",\"parsed\":true,\"reason\":\"NotApplicable\",",
+            "\"status\":\"OK\",\"generatedFiles\":[],\"wingmanUploadTentative\":true,",
+            "\"wingmanUploadFailed\":false,\"wingmanUploadRefused\":true,\"elapsed\":3210}\n"
+        );
+        let wm = parse_processed_line(wm_stdout).unwrap();
+        assert!(wm.parsed);
+        assert!(wm.wingman_upload_tentative);
+        assert!(!wm.wingman_upload_failed);
+        assert!(wm.wingman_upload_refused);
+    }
+
+    #[test]
+    fn renders_wingman_upload_conf_with_required_flags() {
+        let conf = render_conf(&EiConfMode::WingmanUpload {
+            out_dir: PathBuf::from("/tmp/ei_wm"),
+            memory_limit_mb: 2048,
+        });
+        assert!(conf.contains("SaveOutHTML=false\n"));
+        assert!(conf.contains("SaveOutJSON=false\n"));
+        assert!(conf.contains("ParsePhases=true\n"));
+        assert!(conf.contains("ParseCombatReplay=true\n"));
+        assert!(conf.contains("ComputeDamageModifiers=true\n"));
+        assert!(conf.contains("Anonymous=false\n"));
+        assert!(conf.contains("DetailledWvW=false\n"));
+        assert!(conf.contains("UploadToDPSReports=false\n"));
+        assert!(conf.contains("UploadToWingman=true\n"));
+        assert!(conf.contains("MemoryLimit=2048\n"));
+        assert!(conf.contains("OutLocation=/tmp/ei_wm\n"));
     }
 
     #[test]

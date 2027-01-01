@@ -23,7 +23,7 @@ use crate::log_index::{
 };
 use crate::model::{CACHE_SCHEMA_VERSION, CompactReport, EncounterMode};
 
-const DB_SCHEMA_VERSION: i64 = 3;
+const DB_SCHEMA_VERSION: i64 = 5;
 const HTML_DIR_NAME: &str = "html";
 const HTML_SCRIPTS_DIR_NAME: &str = "scripts";
 const META_NEXT_ACCESS_SEQ: &str = "next_access_seq";
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS logs (
     pinned INTEGER NOT NULL DEFAULT 0,
     dps_report_url TEXT,
     wingman_imported INTEGER NOT NULL DEFAULT 0,
+    wingman_url TEXT,
     parse_error TEXT,
     outcome_name TEXT,
     outcome_mode TEXT,
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS logs (
     outcome_wipe_hp REAL,
     outcome_wipe_phase TEXT,
     recorded_by TEXT,
+    recorded_account TEXT,
     report_schema_version INTEGER,
     report_blob BLOB,
     report_bytes INTEGER NOT NULL DEFAULT 0,
@@ -285,7 +287,7 @@ impl MistLogStore {
         let mut existing_by_rel: HashMap<String, CarryOverMeta> = HashMap::new();
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT key, rel_path, pinned, dps_report_url, wingman_imported FROM logs",
+                "SELECT key, rel_path, pinned, dps_report_url, wingman_imported, wingman_url FROM logs",
             )?;
             let rows = stmt.query_map([], |row| {
                 let key: String = row.get(0)?;
@@ -293,6 +295,7 @@ impl MistLogStore {
                 let pinned = row.get::<_, i64>(2)? != 0;
                 let dps_report_url: Option<String> = row.get(3)?;
                 let wingman_imported = row.get::<_, i64>(4)? != 0;
+                let wingman_url: Option<String> = row.get(5)?;
                 Ok((
                     key,
                     rel_path,
@@ -300,6 +303,7 @@ impl MistLogStore {
                         pinned,
                         dps_report_url,
                         wingman_imported,
+                        wingman_url,
                     },
                 ))
             })?;
@@ -440,7 +444,7 @@ impl MistLogStore {
                 ts_year, ts_month, ts_day, ts_hour, ts_minute, ts_second,
                 modified_unix_secs, size_bytes, format,
                 evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
-                pinned, dps_report_url, wingman_imported,
+                pinned, dps_report_url, wingman_imported, wingman_url,
                 outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
                 outcome_wipe_phase, parse_error
              FROM logs",
@@ -467,7 +471,7 @@ impl MistLogStore {
                 ts_year, ts_month, ts_day, ts_hour, ts_minute, ts_second,
                 modified_unix_secs, size_bytes, format,
                 evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
-                pinned, dps_report_url, wingman_imported,
+                pinned, dps_report_url, wingman_imported, wingman_url,
                 outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
                 outcome_wipe_phase, parse_error
              FROM logs
@@ -563,6 +567,52 @@ impl MistLogStore {
         Ok(changed > 0)
     }
 
+    /// Persists the GW2 Wingman upload flag and optional permalink for `key`.
+    /// When `url` is `None`, any previously stored `wingman_url` is preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Sqlite`] if the update fails.
+    pub fn set_wingman_result(
+        &mut self,
+        key: &CacheKey,
+        imported: bool,
+        url: Option<&str>,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE logs
+             SET wingman_imported = ?1,
+                 wingman_url = COALESCE(?2, wingman_url)
+             WHERE key = ?3",
+            params![i64::from(imported), url, key.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Resolves the recorder's GW2 account name (`Account.1234`), preferring the stored
+    /// `logs.recorded_account` value for `key`, then joining `logs.recorded_by` with
+    /// `log_players.character_name`, and finally falling back to the most recent non-empty
+    /// recorder account in the database when `key` itself is unparsed or filtered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::Sqlite`] if querying SQLite fails.
+    pub fn get_recorded_account(&self, key: &CacheKey) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(NULLIF(l.recorded_account, ''), NULLIF(lp.account, '')) AS acc
+             FROM logs l
+             LEFT JOIN log_players lp
+               ON lp.log_key = l.key
+              AND lp.character_name = l.recorded_by
+             WHERE COALESCE(NULLIF(l.recorded_account, ''), NULLIF(lp.account, '')) IS NOT NULL
+             ORDER BY (l.key = ?1) DESC, l.modified_unix_secs DESC
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![key.as_str()], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(MistLogError::from)
+    }
+
     /// Persists or clears a permanent `GW2EICLI` content failure message for `key` so automatic
     /// backlog and click-to-parse flows stop retrying invalid logs.
     ///
@@ -618,19 +668,19 @@ impl MistLogStore {
                 ts_year, ts_month, ts_day, ts_hour, ts_minute, ts_second,
                 modified_unix_secs, size_bytes, format,
                 boss_name, category,
-                pinned, dps_report_url, wingman_imported,
+                pinned, dps_report_url, wingman_imported, wingman_url,
                 outcome_name, outcome_mode, outcome_success, outcome_duration_ms, outcome_wipe_hp,
-                outcome_wipe_phase, recorded_by,
+                outcome_wipe_phase, recorded_by, recorded_account,
                 report_schema_version, report_blob, report_bytes, report_access_seq
              ) VALUES (
                 ?1, ?2, ?3,
                 ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12,
                 ?13, ?14,
-                ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24,
-                ?25, ?26, ?27, ?28
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30
              )
              ON CONFLICT(key) DO UPDATE SET
                 boss_name = excluded.boss_name,
@@ -643,6 +693,7 @@ impl MistLogStore {
                 outcome_wipe_hp = excluded.outcome_wipe_hp,
                 outcome_wipe_phase = excluded.outcome_wipe_phase,
                 recorded_by = excluded.recorded_by,
+                recorded_account = excluded.recorded_account,
                 report_schema_version = excluded.report_schema_version,
                 report_blob = excluded.report_blob,
                 report_bytes = excluded.report_bytes,
@@ -665,6 +716,7 @@ impl MistLogStore {
                 i64::from(carry.pinned),
                 carry.dps_report_url,
                 i64::from(carry.wingman_imported),
+                carry.wingman_url,
                 meta.name,
                 mode_to_db(meta.mode),
                 i64::from(meta.success),
@@ -672,6 +724,7 @@ impl MistLogStore {
                 meta.wipe_hp_percent.map(f64::from),
                 meta.wipe_phase_name.as_deref(),
                 meta.recorded_by,
+                (!meta.recorded_account.is_empty()).then_some(meta.recorded_account.as_str()),
                 i64::from(CACHE_SCHEMA_VERSION),
                 blob,
                 blob_bytes_i64,
@@ -1269,6 +1322,7 @@ struct CarryOverMeta {
     pinned: bool,
     dps_report_url: Option<String>,
     wingman_imported: bool,
+    wingman_url: Option<String>,
 }
 
 fn ensure_html_dirs(cache_root: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -1321,6 +1375,20 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
             "ALTER TABLE logs ADD COLUMN outcome_wipe_phase TEXT;
              PRAGMA user_version = 3;",
         )?;
+        version = 3;
+    }
+    if version < 4 {
+        conn.execute_batch(
+            "ALTER TABLE logs ADD COLUMN wingman_url TEXT;
+             PRAGMA user_version = 4;",
+        )?;
+        version = 4;
+    }
+    if version < 5 {
+        conn.execute_batch(
+            "ALTER TABLE logs ADD COLUMN recorded_account TEXT;
+             PRAGMA user_version = 5;",
+        )?;
     }
     Ok(())
 }
@@ -1371,18 +1439,19 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn read_carry_over_by_rel_path(tx: &Transaction<'_>, rel_path: &str) -> Result<CarryOverMeta> {
-    let row: Option<(i64, Option<String>, i64)> = tx
+    let row: Option<(i64, Option<String>, i64, Option<String>)> = tx
         .query_row(
-            "SELECT pinned, dps_report_url, wingman_imported FROM logs WHERE rel_path = ?1",
+            "SELECT pinned, dps_report_url, wingman_imported, wingman_url FROM logs WHERE rel_path = ?1",
             params![rel_path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
     Ok(match row {
-        Some((pinned, dps_report_url, wingman_imported)) => CarryOverMeta {
+        Some((pinned, dps_report_url, wingman_imported, wingman_url)) => CarryOverMeta {
             pinned: pinned != 0,
             dps_report_url,
             wingman_imported: wingman_imported != 0,
+            wingman_url,
         },
         None => CarryOverMeta::default(),
     })
@@ -1424,13 +1493,13 @@ fn insert_indexed_log_tx(
             ts_year, ts_month, ts_day, ts_hour, ts_minute, ts_second,
             modified_unix_secs, size_bytes, format,
             evtc_date, revision, species_id, boss_name, category, approx_duration_secs,
-            pinned, dps_report_url, wingman_imported
+            pinned, dps_report_url, wingman_imported, wingman_url
          ) VALUES (
             ?1, ?2, ?3,
             ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12,
             ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21
+            ?19, ?20, ?21, ?22
          )",
         params![
             key.as_str(),
@@ -1454,6 +1523,7 @@ fn insert_indexed_log_tx(
             i64::from(carry.pinned),
             carry.dps_report_url,
             i64::from(carry.wingman_imported),
+            carry.wingman_url,
         ],
     )?;
     Ok(())
@@ -1722,14 +1792,15 @@ fn row_to_archive_entry(
     let pinned = row.get::<_, i64>(18)? != 0;
     let dps_report_url: Option<String> = row.get(19)?;
     let wingman_imported = row.get::<_, i64>(20)? != 0;
+    let wingman_url: Option<String> = row.get(21)?;
 
-    let outcome_name: Option<String> = row.get(21)?;
-    let outcome_mode: Option<String> = row.get(22)?;
-    let outcome_success: Option<i64> = row.get(23)?;
-    let outcome_duration_ms: Option<i64> = row.get(24)?;
-    let outcome_wipe_hp: Option<f64> = row.get(25)?;
-    let outcome_wipe_phase: Option<String> = row.get(26)?;
-    let parse_error: Option<String> = row.get(27)?;
+    let outcome_name: Option<String> = row.get(22)?;
+    let outcome_mode: Option<String> = row.get(23)?;
+    let outcome_success: Option<i64> = row.get(24)?;
+    let outcome_duration_ms: Option<i64> = row.get(25)?;
+    let outcome_wipe_hp: Option<f64> = row.get(26)?;
+    let outcome_wipe_phase: Option<String> = row.get(27)?;
+    let parse_error: Option<String> = row.get(28)?;
 
     #[allow(clippy::cast_possible_truncation)]
     let outcome = match (
@@ -1769,6 +1840,7 @@ fn row_to_archive_entry(
         pinned,
         dps_report_url,
         wingman_imported,
+        wingman_url,
         parse_error,
         outcome,
     })
@@ -1909,6 +1981,7 @@ mod tests {
                 arc_version: "EVTC20261201".to_owned(),
                 ei_version: "3.34".to_owned(),
                 recorded_by: "Tester".to_owned(),
+                recorded_account: String::new(),
             },
             players: vec![PlayerInfo {
                 name: "Gazoleene".to_owned(),
@@ -2481,7 +2554,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, DB_SCHEMA_VERSION);
 
         store.rescan(&logs_dir).unwrap();
         assert!(
@@ -2594,5 +2667,212 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert!(!p_ok.exists());
         assert_eq!(store.stats().unwrap().total_logs, 1);
+    }
+
+    #[test]
+    fn set_wingman_result_persists_url_carries_over_and_resolves_recorded_account() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        let log_path = logs_dir.join("HT/20261202-230138.zevtc");
+        write_zevtc(&log_path, 43488, 64);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        let first = store
+            .index_single_file(&logs_dir, &log_path)
+            .unwrap()
+            .unwrap();
+        let log_entry = LogEntry {
+            path: log_path.clone(),
+            rel_path: first.rel_path.clone(),
+            boss_folder: first.boss_folder.clone(),
+            timestamp: first.timestamp,
+            modified_unix_secs: first.modified_unix_secs,
+            size_bytes: first.size_bytes,
+            format: first.format,
+        };
+        let mut report = sample_report(
+            "Harvest Temple",
+            EncounterMode::Challenge,
+            false,
+            Some(50.0),
+        );
+        report.encounter.recorded_by = "Gazoleene".to_owned();
+        let key = store.put_report(&log_entry, &report).unwrap();
+
+        let recorder_account = store.get_recorded_account(&key).unwrap();
+        assert_eq!(recorder_account.as_deref(), Some("Alice.1234"));
+
+        let wm_url = "https://gw2wingman.nevermindcreations.de/log/abc123";
+        assert!(store.set_wingman_result(&key, true, Some(wm_url)).unwrap());
+        // Updating with None preserves existing wingman_url.
+        assert!(store.set_wingman_result(&key, true, None).unwrap());
+        let saved = store.get_entry(&logs_dir, &key).unwrap().unwrap();
+        assert!(saved.wingman_imported);
+        assert_eq!(saved.wingman_url.as_deref(), Some(wm_url));
+
+        // Rewrite file with new size and verify carry-over keeps wingman_url.
+        write_zevtc(&log_path, 43488, 128);
+        let mut raw = fs::read(&log_path).unwrap();
+        raw.extend_from_slice(&[0u8; 64]);
+        fs::write(&log_path, raw).unwrap();
+        let updated = store
+            .index_single_file(&logs_dir, &log_path)
+            .unwrap()
+            .unwrap();
+        assert_ne!(updated.key, key);
+        assert!(updated.wingman_imported);
+        assert_eq!(updated.wingman_url.as_deref(), Some(wm_url));
+    }
+
+    #[test]
+    fn set_wingman_result_preserves_existing_permalink_and_carries_over_on_rescan() {
+        let dir = tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        let log_path = logs_dir.join("vg/20261231-200000.zevtc");
+        write_zevtc(&log_path, 15438, 128);
+
+        let mut store = MistLogStore::open(
+            dir.path().join("mistlog.db"),
+            &dir.path().join("cache"),
+            default_limits(),
+        )
+        .unwrap();
+        store.rescan(&logs_dir).unwrap();
+        let entry = store.entries(Some(&logs_dir)).unwrap().remove(0);
+
+        let url = "https://gw2wingman.nevermindcreations.de/log/vg_1";
+        assert!(
+            store
+                .set_wingman_result(&entry.key, true, Some(url))
+                .unwrap()
+        );
+        assert!(store.set_wingman_result(&entry.key, true, None).unwrap());
+
+        let refreshed = store.get_entry(&logs_dir, &entry.key).unwrap().unwrap();
+        assert!(refreshed.wingman_imported);
+        assert_eq!(refreshed.wingman_url.as_deref(), Some(url));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn migrates_v3_database_through_v5_and_falls_back_to_recent_recorded_account() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mistlog.db");
+        let logs_dir = dir.path().join("logs");
+        let parsed_path = logs_dir.join("vg/20261231-190000.zevtc");
+        let unparsed_path = logs_dir.join("vg/20261231-200000.zevtc");
+        write_zevtc(&parsed_path, 15438, 128);
+        write_zevtc(&unparsed_path, 15438, 192);
+
+        // Seed a realistic v3 schema without wingman_url or recorded_account.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, int_val INTEGER NOT NULL);
+                 INSERT INTO meta (key, int_val) VALUES ('next_access_seq', 1);
+                 CREATE TABLE logs (
+                     key TEXT PRIMARY KEY,
+                     rel_path TEXT NOT NULL UNIQUE,
+                     boss_folder TEXT,
+                     ts_year INTEGER,
+                     ts_month INTEGER,
+                     ts_day INTEGER,
+                     ts_hour INTEGER,
+                     ts_minute INTEGER,
+                     ts_second INTEGER,
+                     modified_unix_secs INTEGER NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     format TEXT NOT NULL,
+                     evtc_date TEXT,
+                     revision INTEGER,
+                     species_id INTEGER,
+                     boss_name TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     approx_duration_secs INTEGER,
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     dps_report_url TEXT,
+                     wingman_imported INTEGER NOT NULL DEFAULT 0,
+                     parse_error TEXT,
+                     outcome_name TEXT,
+                     outcome_mode TEXT,
+                     outcome_success INTEGER,
+                     outcome_duration_ms INTEGER,
+                     outcome_wipe_hp REAL,
+                     outcome_wipe_phase TEXT,
+                     recorded_by TEXT,
+                     report_schema_version INTEGER,
+                     report_blob BLOB,
+                     report_bytes INTEGER NOT NULL DEFAULT 0,
+                     report_access_seq INTEGER NOT NULL DEFAULT 0,
+                     html_cached INTEGER NOT NULL DEFAULT 0,
+                     html_bytes INTEGER NOT NULL DEFAULT 0,
+                     html_access_seq INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE log_players (
+                     log_key TEXT NOT NULL REFERENCES logs(key) ON DELETE CASCADE,
+                     player_index INTEGER NOT NULL,
+                     account TEXT NOT NULL,
+                     character_name TEXT NOT NULL,
+                     profession TEXT NOT NULL,
+                     subgroup INTEGER NOT NULL,
+                     target_dps INTEGER NOT NULL,
+                     all_dps INTEGER NOT NULL,
+                     target_breakbar REAL NOT NULL,
+                     PRIMARY KEY (log_key, player_index)
+                 );
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        let mut store =
+            MistLogStore::open(db_path.clone(), &dir.path().join("cache"), default_limits())
+                .unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+
+        let parsed_arch = store
+            .index_single_file(&logs_dir, &parsed_path)
+            .unwrap()
+            .unwrap();
+        let unparsed_arch = store
+            .index_single_file(&logs_dir, &unparsed_path)
+            .unwrap()
+            .unwrap();
+
+        let parsed_entry = LogEntry {
+            path: parsed_path.clone(),
+            rel_path: parsed_arch.rel_path,
+            boss_folder: parsed_arch.boss_folder,
+            timestamp: parsed_arch.timestamp,
+            modified_unix_secs: parsed_arch.modified_unix_secs,
+            size_bytes: parsed_arch.size_bytes,
+            format: parsed_arch.format,
+        };
+        let mut report = sample_report("Vale Guardian", EncounterMode::Normal, true, None);
+        report.encounter.recorded_by = "FilteredOutSpec".to_owned();
+        report.encounter.recorded_account = "Direct.9999".to_owned();
+        let parsed_key = store.put_report(&parsed_entry, &report).unwrap();
+
+        assert_eq!(
+            store.get_recorded_account(&parsed_key).unwrap().as_deref(),
+            Some("Direct.9999")
+        );
+        // Unparsed pull falls back to the most recent known non-empty recorder account.
+        assert_eq!(
+            store
+                .get_recorded_account(&unparsed_arch.key)
+                .unwrap()
+                .as_deref(),
+            Some("Direct.9999")
+        );
     }
 }

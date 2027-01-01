@@ -217,13 +217,25 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) -
     let mut action = SidebarAction::None;
 
     let row_right = ui.cursor_screen_pos()[0] + ui.content_region_avail()[0];
-    filter_pill(ui, "Raids & Strikes", &mut state.show_raids);
-    ui.same_line_with_spacing(0.0, 4.0);
-    filter_pill(ui, "Fractals", &mut state.show_fractals);
-    ui.same_line_with_spacing(0.0, 4.0);
-    filter_pill(ui, "WvW", &mut state.show_wvw);
-    ui.same_line_with_spacing(0.0, 4.0);
-    filter_pill(ui, "Other", &mut state.show_other);
+    let mut on_first_row = true;
+    let filters = [
+        ("Raids & Strikes", &mut state.show_raids),
+        ("Fractals", &mut state.show_fractals),
+        ("WvW", &mut state.show_wvw),
+        ("Other", &mut state.show_other),
+    ];
+    for (idx, (label, flag)) in filters.into_iter().enumerate() {
+        let pill_w = ui.calc_text_size(label)[0] + 12.0;
+        if idx > 0 {
+            let remaining = row_right - ui.item_rect_max()[0];
+            if remaining >= pill_w + 4.0 {
+                ui.same_line_with_spacing(0.0, 4.0);
+            } else {
+                on_first_row = false;
+            }
+        }
+        filter_pill(ui, label, flag);
+    }
     let any_filtered = state.any_filtered();
 
     let show_dock = is_summary_undocked();
@@ -231,7 +243,7 @@ fn render_filter_bar(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) -
     let icon_w = ui.frame_height();
     let right_icons_w = icon_w * icon_count + (icon_count - 1.0) * 4.0;
     let remaining_top_w = row_right - ui.item_rect_max()[0];
-    let icons_on_top_row = remaining_top_w >= right_icons_w + 6.0;
+    let icons_on_top_row = on_first_row && remaining_top_w >= right_icons_w + 6.0;
     if icons_on_top_row {
         align_right_on_same_line(ui, right_icons_w, 4.0);
         action = render_sidebar_icons(ui, show_dock);
@@ -344,7 +356,7 @@ fn render_log_table(ui: &Ui<'_>, state: &mut SidebarState, snap: &UiSnapshot) {
     ui.table_setup_column_with(TableColumnSetup {
         name: "Res",
         flags: TableColumnFlags::WIDTH_FIXED | TableColumnFlags::PREFER_SORT_ASCENDING,
-        init_width_or_weight: sortable_column_init_width(ui, "Res", &["100%", "KILL", "WIPE"]),
+        init_width_or_weight: sortable_column_init_width(ui, "Res", &["KILL", "WIPE"]),
         ..TableColumnSetup::new("Res")
     });
     ui.table_headers_row();
@@ -449,7 +461,7 @@ fn render_log_row(ui: &Ui<'_>, entry: &ArchiveEntry, entry_idx: usize, snap: &Ui
         } else {
             COLOR_WIPE
         };
-        render_table_text_right(ui, &res, color);
+        render_table_text_right(ui, res, color);
     } else if entry.parse_error.is_some() {
         render_table_text_right(ui, "N/A", COLOR_TEXT_MUTED);
     } else {
@@ -496,8 +508,18 @@ fn render_log_tooltip(ui: &Ui<'_>, entry: &ArchiveEntry) {
     } else {
         ""
     };
+    let uploaded_line = if entry.dps_report_url.is_some() {
+        "\ndps.report: Uploaded"
+    } else {
+        ""
+    };
+    let wingman_line = if entry.wingman_imported || entry.wingman_url.is_some() {
+        "\nWingman: Uploaded"
+    } else {
+        ""
+    };
     ui.tooltip_text(format!(
-        "{}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}{pinned_line}",
+        "{}\n{ts} | {}\nDuration: {dur} | Size: {size_kb} KB\nResult: {outcome}{pinned_line}{uploaded_line}{wingman_line}",
         entry.boss_name, entry.category
     ));
 }

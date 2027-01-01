@@ -30,11 +30,14 @@ pub enum MistLogError {
     #[error("ZIP archive error: {0}")]
     Zip(String),
 
-    #[error("SHA256 digest mismatch (expected {expected}, got {actual})")]
+    #[error("Digest mismatch (expected {expected}, got {actual})")]
     DigestMismatch { expected: String, actual: String },
 
     #[error("Release asset not found: {0}")]
     EiReleaseAssetMissing(String),
+
+    #[error(".NET runtime release asset not found: {0}")]
+    DotNetReleaseAssetMissing(String),
 
     #[error("GW2EICLI failed (exit={exit_code:?}, reason={reason}): {stderr}")]
     EiProcessFailed {
@@ -48,6 +51,15 @@ pub enum MistLogError {
 
     #[error("Cache serialization error: {0}")]
     CacheCodec(String),
+
+    #[error("dps.report upload failed: {0}")]
+    UploadFailed(String),
+
+    #[error("dps.report rate limit reached; try again shortly")]
+    RateLimited,
+
+    #[error("Wingman upload failed: {0}")]
+    WingmanFailed(String),
 
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),

@@ -52,6 +52,25 @@ impl AutoParseCategories {
     }
 }
 
+/// Controls whether `MistLog` uses a managed addon-scoped `.NET 10` runtime or a manual
+/// system / custom `DOTNET_ROOT` installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DotNetInstallMode {
+    Managed,
+    #[default]
+    Manual,
+}
+
+/// Controls whether `MistLog` uses its managed `GW2EICLI` download or a user-supplied executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EiInstallMode {
+    #[default]
+    Managed,
+    Manual,
+}
+
 /// User configuration persisted as JSON.
 ///
 /// ```
@@ -66,6 +85,9 @@ impl AutoParseCategories {
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppConfig {
     pub custom_logs_dir: Option<PathBuf>,
+    pub dotnet_mode: DotNetInstallMode,
+    pub custom_dotnet_root: Option<PathBuf>,
+    pub ei_mode: EiInstallMode,
     pub custom_ei_path: Option<PathBuf>,
     pub max_auto_parse_mb: u64,
     pub auto_parse_new_logs: bool,
@@ -82,6 +104,10 @@ pub struct AppConfig {
     pub html_cache_max_mb: u64,
     pub html_external_scripts: bool,
     pub dps_report_user_token: Option<String>,
+    pub auto_upload_dps_report: bool,
+    pub auto_upload_wingman: bool,
+    pub dps_report_anonymous: bool,
+    pub dps_report_detailed_wvw: bool,
     pub show_account_names: bool,
     pub show_dps_bars: bool,
 }
@@ -91,6 +117,9 @@ impl fmt::Debug for AppConfig {
         let token = self.dps_report_user_token.as_ref().map(|_| "<redacted>");
         f.debug_struct("AppConfig")
             .field("custom_logs_dir", &self.custom_logs_dir)
+            .field("dotnet_mode", &self.dotnet_mode)
+            .field("custom_dotnet_root", &self.custom_dotnet_root)
+            .field("ei_mode", &self.ei_mode)
             .field("custom_ei_path", &self.custom_ei_path)
             .field("max_auto_parse_mb", &self.max_auto_parse_mb)
             .field("auto_parse_new_logs", &self.auto_parse_new_logs)
@@ -107,6 +136,10 @@ impl fmt::Debug for AppConfig {
             .field("html_cache_max_mb", &self.html_cache_max_mb)
             .field("html_external_scripts", &self.html_external_scripts)
             .field("dps_report_user_token", &token)
+            .field("auto_upload_dps_report", &self.auto_upload_dps_report)
+            .field("auto_upload_wingman", &self.auto_upload_wingman)
+            .field("dps_report_anonymous", &self.dps_report_anonymous)
+            .field("dps_report_detailed_wvw", &self.dps_report_detailed_wvw)
             .field("show_account_names", &self.show_account_names)
             .field("show_dps_bars", &self.show_dps_bars)
             .finish()
@@ -117,6 +150,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             custom_logs_dir: None,
+            dotnet_mode: DotNetInstallMode::default(),
+            custom_dotnet_root: None,
+            ei_mode: EiInstallMode::default(),
             custom_ei_path: None,
             max_auto_parse_mb: 25,
             auto_parse_new_logs: true,
@@ -133,6 +169,10 @@ impl Default for AppConfig {
             html_cache_max_mb: 500,
             html_external_scripts: true,
             dps_report_user_token: None,
+            auto_upload_dps_report: false,
+            auto_upload_wingman: false,
+            dps_report_anonymous: false,
+            dps_report_detailed_wvw: false,
             show_account_names: false,
             show_dps_bars: false,
         }
@@ -172,6 +212,46 @@ impl AppConfig {
         size_bytes <= self.max_auto_parse_mb.saturating_mul(1024 * 1024)
     }
 
+    /// Returns `true` if a newly arrived live log of `category` and `size_bytes` should be
+    /// automatically uploaded to `dps.report` under the current settings.
+    ///
+    /// This check is independent of `auto_parse_new_logs` so users without local Elite Insights
+    /// can still auto-upload live pulls.
+    pub fn should_auto_upload(&self, category: EncounterCategory, size_bytes: u64) -> bool {
+        if !self.auto_upload_dps_report
+            || !self.auto_parse_categories.includes(category)
+            || size_bytes == 0
+            || size_bytes > crate::constants::DPS_REPORT_MAX_FILE_BYTES
+        {
+            return false;
+        }
+        if self.max_auto_parse_mb == 0 {
+            return true;
+        }
+        size_bytes <= self.max_auto_parse_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Returns `true` if a newly arrived live log of `category` and `size_bytes` should be
+    /// automatically uploaded directly to GW2 Wingman under the current settings.
+    ///
+    /// Restricted to Raids, Strikes, and Fractals, and independent of `auto_parse_new_logs`.
+    pub fn should_auto_upload_wingman(&self, category: EncounterCategory, size_bytes: u64) -> bool {
+        if !self.auto_upload_wingman
+            || !matches!(
+                category,
+                EncounterCategory::Raid | EncounterCategory::Strike | EncounterCategory::Fractal
+            )
+            || !self.auto_parse_categories.includes(category)
+            || size_bytes == 0
+        {
+            return false;
+        }
+        if self.max_auto_parse_mb == 0 {
+            return true;
+        }
+        size_bytes <= self.max_auto_parse_mb.saturating_mul(1024 * 1024)
+    }
+
     /// Loads configuration from `path`, returning [`Self::default()`] if the file does not exist.
     ///
     /// # Errors
@@ -188,7 +268,14 @@ impl AppConfig {
             Err(err) => return Err(MistLogError::io_path(path, err)),
         };
 
-        let config = serde_json::from_str(&content)?;
+        let raw: serde_json::Value = serde_json::from_str(&content)?;
+        let has_ei_mode = raw
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("ei_mode"));
+        let mut config: Self = serde_json::from_value(raw)?;
+        if !has_ei_mode && config.custom_ei_path.is_some() {
+            config.ei_mode = EiInstallMode::Manual;
+        }
         Ok(config)
     }
 
@@ -231,6 +318,9 @@ mod tests {
     fn defaults_match_expected_values() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.custom_logs_dir, None);
+        assert_eq!(cfg.dotnet_mode, DotNetInstallMode::Manual);
+        assert_eq!(cfg.custom_dotnet_root, None);
+        assert_eq!(cfg.ei_mode, EiInstallMode::Managed);
         assert_eq!(cfg.custom_ei_path, None);
         assert_eq!(cfg.max_auto_parse_mb, 25);
         assert!(cfg.auto_parse_new_logs);
@@ -253,6 +343,10 @@ mod tests {
         assert_eq!(cfg.html_cache_max_mb, 500);
         assert!(cfg.html_external_scripts);
         assert_eq!(cfg.dps_report_user_token, None);
+        assert!(!cfg.auto_upload_dps_report);
+        assert!(!cfg.auto_upload_wingman);
+        assert!(!cfg.dps_report_anonymous);
+        assert!(!cfg.dps_report_detailed_wvw);
         assert!(!cfg.show_account_names);
         assert!(!cfg.show_dps_bars);
     }
@@ -332,7 +426,61 @@ mod tests {
         assert_eq!(cfg.max_backlog_parse_count, 50);
         assert!(!cfg.auto_parse_categories.wvw);
         assert!(cfg.auto_parse_categories.raids);
+        assert!(!cfg.auto_upload_dps_report);
+        assert!(!cfg.auto_upload_wingman);
+        assert!(!cfg.dps_report_anonymous);
+        assert!(!cfg.dps_report_detailed_wvw);
         assert!(!cfg.show_dps_bars);
+    }
+
+    #[test]
+    fn should_auto_upload_respects_toggle_categories_limits_and_independence() {
+        let one_mb = 1024 * 1024;
+        let mut cfg = AppConfig {
+            auto_parse_new_logs: false,
+            ..AppConfig::default()
+        };
+        assert!(!cfg.should_auto_upload(EncounterCategory::Raid, one_mb));
+
+        cfg.auto_upload_dps_report = true;
+        assert!(cfg.should_auto_upload(EncounterCategory::Raid, 25 * one_mb));
+        assert!(!cfg.should_auto_upload(EncounterCategory::Raid, 25 * one_mb + 1));
+        assert!(!cfg.should_auto_upload(EncounterCategory::Raid, 0));
+        assert!(!cfg.should_auto_upload(EncounterCategory::WvW, one_mb));
+
+        cfg.auto_parse_categories.wvw = true;
+        assert!(cfg.should_auto_upload(EncounterCategory::WvW, one_mb));
+
+        cfg.max_auto_parse_mb = 0;
+        assert!(cfg.should_auto_upload(EncounterCategory::Raid, 100 * one_mb));
+        assert!(!cfg.should_auto_upload(EncounterCategory::Raid, 100 * one_mb + 1));
+    }
+
+    #[test]
+    fn should_auto_upload_wingman_restricts_categories_and_size() {
+        let one_mb = 1024 * 1024;
+        let mut cfg = AppConfig {
+            auto_parse_new_logs: false,
+            ..AppConfig::default()
+        };
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Raid, one_mb));
+
+        cfg.auto_upload_wingman = true;
+        assert!(cfg.should_auto_upload_wingman(EncounterCategory::Raid, 25 * one_mb));
+        assert!(cfg.should_auto_upload_wingman(EncounterCategory::Strike, one_mb));
+        assert!(cfg.should_auto_upload_wingman(EncounterCategory::Fractal, one_mb));
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Raid, 25 * one_mb + 1));
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Raid, 0));
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::WvW, one_mb));
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Golem, one_mb));
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Convergence, one_mb));
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Other, one_mb));
+
+        cfg.auto_parse_categories.fractals = false;
+        assert!(!cfg.should_auto_upload_wingman(EncounterCategory::Fractal, one_mb));
+
+        cfg.max_auto_parse_mb = 0;
+        assert!(cfg.should_auto_upload_wingman(EncounterCategory::Raid, 120 * one_mb));
     }
 
     #[test]
@@ -378,5 +526,32 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
+    }
+
+    #[test]
+    fn legacy_custom_ei_path_without_ei_mode_migrates_to_manual() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"custom_ei_path": "C:\\Tools\\GuildWars2EliteInsights-CLI.exe"}"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(cfg.ei_mode, EiInstallMode::Manual);
+        assert_eq!(cfg.dotnet_mode, DotNetInstallMode::Manual);
+        assert_eq!(
+            cfg.custom_ei_path,
+            Some(PathBuf::from(r"C:\Tools\GuildWars2EliteInsights-CLI.exe"))
+        );
+
+        fs::write(
+            &path,
+            r#"{"ei_mode": "managed", "custom_ei_path": "C:\\Tools\\GuildWars2EliteInsights-CLI.exe"}"#,
+        )
+        .unwrap();
+        let explicit = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(explicit.ei_mode, EiInstallMode::Managed);
     }
 }

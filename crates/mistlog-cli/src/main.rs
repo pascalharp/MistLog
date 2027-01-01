@@ -3,20 +3,24 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use mistlog_core::constants::ADDON_NAME;
 use mistlog_core::{
     AppConfig, ArchiveFilter, CacheKey, DEFAULT_MECHANIC_WINDOW_MS, DEFAULT_WIPE_TRIAGE_INCIDENTS,
-    EiManager, EiRunner, EiRuntimeStatus, EncounterCategory, LogEntry, LogFormat, LogParser,
-    MistLogStore, StoreLimits, TriageIncidentKind, parse_and_normalize_file, phase_mechanic_counts,
-    phase_subgroup_boons, phase_wipe_triage, resolve_logs_dir, scan_logs_dir,
+    DotNetActiveSource, DotNetInstallMode, DotNetManager, DotNetRuntimeStatus, DpsReportClient,
+    DpsReportUploadOptions, EiInstallMode, EiManager, EiRunner, EiRuntimeStatus, EncounterCategory,
+    LogEntry, LogFormat, LogParser, MistLogStore, StoreLimits, TriageIncidentKind, WingmanClient,
+    WingmanEiOutcome, detect_log_format, parse_and_normalize_file, phase_mechanic_counts,
+    phase_subgroup_boons, phase_wipe_triage, read_evtc_header, resolve_encounter_display,
+    resolve_logs_dir, scan_logs_dir,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -25,22 +29,31 @@ async fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("scan") => run_scan(args.next().map(PathBuf::from))?,
-        Some("ei-status") => {
-            let ei_dir = args
-                .next()
-                .map_or_else(|| PathBuf::from("./ei"), PathBuf::from);
-            run_ei_status(ei_dir).await?;
+        Some("dotnet-status") => {
+            let rest: Vec<String> = args.collect();
+            run_dotnet_status(&rest).await?;
         }
-        Some("raw-parse") => {
+        Some("dotnet-install") => {
+            let dotnet_dir = PathBuf::from(
+                args.next()
+                    .ok_or_else(|| anyhow::anyhow!("usage: dotnet-install <dotnet_dir>"))?,
+            );
+            run_dotnet_install(dotnet_dir).await?;
+        }
+        Some("ei-install") => {
             let ei_dir = PathBuf::from(
                 args.next()
-                    .ok_or_else(|| anyhow::anyhow!("usage: raw-parse <ei_dir> <log_path>"))?,
+                    .ok_or_else(|| anyhow::anyhow!("usage: ei-install <ei_dir>"))?,
             );
-            let log_path = PathBuf::from(
-                args.next()
-                    .ok_or_else(|| anyhow::anyhow!("usage: raw-parse <ei_dir> <log_path>"))?,
-            );
-            run_raw_parse(ei_dir, log_path).await?;
+            run_ei_install(ei_dir).await?;
+        }
+        Some("ei-status") => {
+            let rest: Vec<String> = args.collect();
+            run_ei_status(&rest).await?;
+        }
+        Some("raw-parse") => {
+            let rest: Vec<String> = args.collect();
+            run_raw_parse(&rest).await?;
         }
         Some("normalize") => {
             let json_path =
@@ -90,15 +103,28 @@ async fn main() -> Result<()> {
             };
             run_triage(&json_path, phase_idx)?;
         }
+        Some("upload") => {
+            let rest: Vec<String> = args.collect();
+            run_upload(&rest).await?;
+        }
+        Some("dps-token") => {
+            let client = DpsReportClient::new()?;
+            let token = client.get_user_token(CancellationToken::new()).await?;
+            println!("{token}");
+        }
+        Some("wingman-upload") => {
+            let rest: Vec<String> = args.collect();
+            run_wingman_upload(&rest).await?;
+        }
         Some(other) => {
             anyhow::bail!(
-                "unknown command '{other}'. Supported commands: scan, ei-status, raw-parse, normalize, inspect, cache-list, archive-scan, archive-dry-run, triage"
+                "unknown command '{other}'. Supported commands: scan, dotnet-status, dotnet-install, ei-status, ei-install, raw-parse, normalize, inspect, cache-list, archive-scan, archive-dry-run, triage, upload, dps-token, wingman-upload"
             );
         }
         None => {
             println!("{ADDON_NAME} CLI v{}", env!("CARGO_PKG_VERSION"));
             println!(
-                "Commands: scan [logs_dir] | ei-status [ei_dir] | raw-parse <ei_dir> <log_path> | normalize <ei_json> [cache_dir] | inspect <cache_dir> <key> | cache-list <cache_dir> | archive-scan <logs_dir> [index_path] | archive-dry-run <logs_dir> [flags] | triage <ei_json> [phase_idx]"
+                "Commands: scan [logs_dir] | dotnet-status [dotnet_dir] [--custom-root <dir>] | dotnet-install <dotnet_dir> | ei-status [ei_dir] [--dotnet-root <dir>] | ei-install <ei_dir> | raw-parse <ei_dir> <log_path> [--dotnet-root <dir>] | normalize <ei_json> [cache_dir] | inspect <cache_dir> <key> | cache-list <cache_dir> | archive-scan <logs_dir> [index_path] | archive-dry-run <logs_dir> [flags] | triage <ei_json> [phase_idx] | upload <log_path> [--token <tok>] [--anonymous] [--detailed-wvw] | dps-token | wingman-upload <ei_dir> <log_path> [--account <Account.1234>] [--dotnet-root <dir>]"
             );
         }
     }
@@ -382,15 +408,142 @@ fn run_scan(custom_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn run_ei_status(ei_dir: PathBuf) -> Result<()> {
+async fn run_dotnet_status(args: &[String]) -> Result<()> {
+    let mut dotnet_dir = PathBuf::from("./dotnet");
+    let mut custom_root: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    if let Some(first) = args.first()
+        && !first.starts_with("--")
+    {
+        dotnet_dir = PathBuf::from(first);
+        idx = 1;
+    }
+    while let Some(flag) = args.get(idx) {
+        if flag == "--custom-root" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("--custom-root requires a directory"))?;
+            custom_root = Some(PathBuf::from(val));
+            idx += 2;
+        } else {
+            anyhow::bail!("unknown dotnet-status flag '{flag}'");
+        }
+    }
+
+    let mgr = DotNetManager::new(dotnet_dir)?;
+    let cfg = if let Some(root) = custom_root {
+        AppConfig {
+            dotnet_mode: DotNetInstallMode::Manual,
+            custom_dotnet_root: Some(root),
+            ..AppConfig::default()
+        }
+    } else if mgr.has_managed_install() {
+        AppConfig {
+            dotnet_mode: DotNetInstallMode::Managed,
+            ..AppConfig::default()
+        }
+    } else {
+        AppConfig::default()
+    };
+
+    match mgr.probe_runtime(&cfg).await {
+        DotNetRuntimeStatus::Ready {
+            source,
+            version,
+            dotnet_root,
+        } => {
+            let src = match source {
+                DotNetActiveSource::Managed => "managed",
+                DotNetActiveSource::ManualSystem => "manual-system",
+                DotNetActiveSource::ManualCustom => "manual-custom",
+            };
+            println!(
+                ".NET 10 Ready ({src}): version={} root={}",
+                version.as_deref().unwrap_or("unknown"),
+                dotnet_root
+                    .as_deref()
+                    .map_or("<system>", |p| p.to_str().unwrap_or("<non-utf8>"))
+            );
+        }
+        DotNetRuntimeStatus::Missing { source, details } => {
+            println!(".NET 10 Missing ({source:?}): {details}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_dotnet_install(dotnet_dir: PathBuf) -> Result<()> {
+    let mgr = DotNetManager::new(dotnet_dir)?;
+    let cancel = CancellationToken::new();
+    let release = mgr.check_latest_release(cancel.clone()).await?;
+    println!(
+        "Installing .NET {} from {}",
+        release.version, release.asset_url
+    );
+    let installed_dir = mgr.install_or_update(&release, cancel).await?;
+    println!(
+        "Installed managed .NET {} to {}",
+        release.version,
+        installed_dir.display()
+    );
+    Ok(())
+}
+
+async fn run_ei_install(ei_dir: PathBuf) -> Result<()> {
     let mgr = EiManager::new(ei_dir)?;
-    match mgr.probe_health(&AppConfig::default()).await {
+    let cancel = CancellationToken::new();
+    let release = mgr.check_latest_release(cancel.clone()).await?;
+    println!(
+        "Installing GW2EICLI {} from {}",
+        release.tag_name, release.asset_url
+    );
+    let exe = mgr.install_or_update(&release, cancel).await?;
+    println!(
+        "Installed managed GW2EICLI {} to {}",
+        release.tag_name,
+        exe.display()
+    );
+    Ok(())
+}
+
+async fn run_ei_status(args: &[String]) -> Result<()> {
+    let mut ei_dir = PathBuf::from("./ei");
+    let mut dotnet_root: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    if let Some(first) = args.first()
+        && !first.starts_with("--")
+    {
+        ei_dir = PathBuf::from(first);
+        idx = 1;
+    }
+    while let Some(flag) = args.get(idx) {
+        if flag == "--dotnet-root" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("--dotnet-root requires a directory"))?;
+            dotnet_root = Some(PathBuf::from(val));
+            idx += 2;
+        } else {
+            anyhow::bail!("unknown ei-status flag '{flag}'");
+        }
+    }
+
+    let mgr = EiManager::new(ei_dir)?;
+    match mgr
+        .probe_health(&AppConfig::default(), dotnet_root.as_deref())
+        .await
+    {
         EiRuntimeStatus::Ready {
             executable,
             version,
+            source,
         } => {
+            let src = match source {
+                EiInstallMode::Managed => "managed",
+                EiInstallMode::Manual => "manual",
+            };
             println!(
-                "GW2EICLI Ready: {} (version: {})",
+                "GW2EICLI Ready ({src}): {} (version: {})",
                 executable.display(),
                 version.as_deref().unwrap_or("unknown")
             );
@@ -411,7 +564,26 @@ async fn run_ei_status(ei_dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn run_raw_parse(ei_dir: PathBuf, log_path: PathBuf) -> Result<()> {
+async fn run_raw_parse(args: &[String]) -> Result<()> {
+    let (Some(ei_dir), Some(log_path)) = (args.first(), args.get(1)) else {
+        anyhow::bail!("usage: raw-parse <ei_dir> <log_path> [--dotnet-root <dir>]");
+    };
+    let ei_dir = PathBuf::from(ei_dir);
+    let log_path = PathBuf::from(log_path);
+    let mut dotnet_root: Option<PathBuf> = None;
+    let mut idx = 2usize;
+    while let Some(flag) = args.get(idx) {
+        if flag == "--dotnet-root" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("--dotnet-root requires a directory"))?;
+            dotnet_root = Some(PathBuf::from(val));
+            idx += 2;
+        } else {
+            anyhow::bail!("unknown raw-parse flag '{flag}'");
+        }
+    }
+
     let mgr = EiManager::new(ei_dir)?;
     let cfg = AppConfig::default();
     let executable = mgr
@@ -422,7 +594,8 @@ async fn run_raw_parse(ei_dir: PathBuf, log_path: PathBuf) -> Result<()> {
         executable,
         std::env::temp_dir().join("mistlog-cli"),
         cfg.ei_memory_limit_mb,
-    );
+    )
+    .with_dotnet_root(dotnet_root);
     let raw = runner
         .parse_to_raw_json(&log_path, CancellationToken::new())
         .await?;
@@ -539,10 +712,163 @@ fn run_cache_list(cache_dir: &Path) -> Result<()> {
             },
         );
         let url = entry.dps_report_url.as_deref().unwrap_or("-");
+        let wingman = entry
+            .wingman_url
+            .as_deref()
+            .unwrap_or(if entry.wingman_imported {
+                "true"
+            } else {
+                "false"
+            });
         println!(
-            "  {} | {} | {outcome} | dps.report={url} | wingman={}",
-            entry.key, entry.boss_name, entry.wingman_imported
+            "  {} | {} | {outcome} | dps.report={url} | wingman={wingman}",
+            entry.key, entry.boss_name
         );
+    }
+    Ok(())
+}
+
+async fn run_upload(args: &[String]) -> Result<()> {
+    let Some(first) = args.first() else {
+        anyhow::bail!("usage: upload <log_path> [--token <token>] [--anonymous] [--detailed-wvw]");
+    };
+    let log_path = PathBuf::from(first);
+    let mut options = DpsReportUploadOptions {
+        user_token: env::var("DPS_REPORT_USER_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        ..DpsReportUploadOptions::default()
+    };
+
+    let mut idx = 1usize;
+    while let Some(flag) = args.get(idx) {
+        match flag.as_str() {
+            "--token" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--token requires a value"))?;
+                options.user_token = Some(value.clone());
+                idx += 2;
+            }
+            "--anonymous" => {
+                options.anonymous = true;
+                idx += 1;
+            }
+            "--detailed-wvw" => {
+                options.detailed_wvw = true;
+                idx += 1;
+            }
+            other => anyhow::bail!("unknown upload flag '{other}'"),
+        }
+    }
+
+    let format = log_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(detect_log_format)
+        .unwrap_or(LogFormat::Evtc);
+    let category = match read_evtc_header(&log_path, format) {
+        Ok(Some(header)) => resolve_encounter_display(None, Some(header.species_id), None).1,
+        _ => EncounterCategory::Other,
+    };
+
+    let client = DpsReportClient::new()?;
+    let res = client
+        .upload_log(&log_path, category, &options, CancellationToken::new())
+        .await?;
+    println!("{}", res.permalink);
+    if let Some(boss) = res.boss_name {
+        let status = match res.success {
+            Some(true) => "KILL",
+            Some(false) => "WIPE",
+            None => "UNKNOWN",
+        };
+        println!("Encounter: {boss} ({status})");
+    }
+    Ok(())
+}
+
+async fn run_wingman_upload(args: &[String]) -> Result<()> {
+    let (Some(ei_dir), Some(log_path)) = (args.first(), args.get(1)) else {
+        anyhow::bail!(
+            "usage: wingman-upload <ei_dir> <log_path> [--account <Account.1234>] [--dotnet-root <dir>]"
+        );
+    };
+    let ei_dir = PathBuf::from(ei_dir);
+    let log_path = PathBuf::from(log_path);
+    let mut account = "-".to_owned();
+    let mut dotnet_root: Option<PathBuf> = None;
+
+    let mut idx = 2usize;
+    while let Some(flag) = args.get(idx) {
+        if flag == "--account" {
+            let value = args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("--account requires a value"))?;
+            account.clone_from(value);
+            idx += 2;
+        } else if flag == "--dotnet-root" {
+            let value = args
+                .get(idx + 1)
+                .ok_or_else(|| anyhow::anyhow!("--dotnet-root requires a directory"))?;
+            dotnet_root = Some(PathBuf::from(value));
+            idx += 2;
+        } else {
+            anyhow::bail!("unknown wingman-upload flag '{flag}'");
+        }
+    }
+
+    let mgr = EiManager::new(ei_dir)?;
+    let cfg = AppConfig::default();
+    let executable = mgr
+        .resolve_executable(&cfg)
+        .ok_or_else(|| anyhow::anyhow!("GW2EICLI executable not found"))?;
+    let work_root = std::env::temp_dir().join("mistlog-cli-wingman");
+    let runner =
+        EiRunner::new(executable, work_root, cfg.ei_memory_limit_mb).with_dotnet_root(dotnet_root);
+
+    let outcome = runner
+        .upload_to_wingman(&log_path, CancellationToken::new())
+        .await?;
+    println!("GW2EICLI Wingman outcome: {outcome:?}");
+
+    let format = log_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(detect_log_format)
+        .unwrap_or(LogFormat::Evtc);
+    let boss_id = read_evtc_header(&log_path, format)
+        .ok()
+        .flatten()
+        .map_or(0, |h| h.species_id);
+    let file_size = std::fs::metadata(&log_path)?.len();
+    let file_name = log_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("log.zevtc");
+
+    let attempts = if matches!(outcome, WingmanEiOutcome::Uploaded) {
+        3
+    } else {
+        1
+    };
+    let client = WingmanClient::new()?;
+    if let Some(url) = client
+        .poll_upload_permalink(
+            file_name,
+            file_size,
+            boss_id,
+            &account,
+            attempts,
+            Duration::from_secs(3),
+            CancellationToken::new(),
+        )
+        .await?
+    {
+        println!("Wingman permalink: {url}");
+    } else {
+        println!("Wingman permalink not resolved yet.");
     }
     Ok(())
 }

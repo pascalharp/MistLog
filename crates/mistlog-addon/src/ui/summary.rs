@@ -1,14 +1,17 @@
 use std::time::{Duration, Instant};
 
-use mistlog_core::constants::DOTNET_DOWNLOAD_URL;
-use mistlog_core::{ArchiveEntry, CacheKey, CompactReport, EiRuntimeStatus, open_in_shell};
-use nexus::imgui::Ui;
+use mistlog_core::constants::{DOTNET_DOWNLOAD_URL, EI_RELEASES_URL};
+use mistlog_core::{
+    ArchiveEntry, CacheKey, CompactReport, DotNetActiveSource, DotNetRuntimeStatus, EiInstallMode,
+    EiRuntimeStatus, EncounterCategory, open_in_shell,
+};
+use nexus::imgui::{ChildWindow, Ui};
 
 use crate::format::{
     compute_phase_rows, format_banner_outcome, format_duration_long, format_full_time,
     format_local_file_url, format_phase_range,
 };
-use crate::state::{EngineCommand, JobPriority, UiSnapshot, send_command};
+use crate::state::{ClipboardTarget, EngineCommand, JobPriority, UiSnapshot, send_command};
 use crate::ui::tab_boons::{BoonsTabState, render_boons_tab};
 use crate::ui::tab_deaths::{DeathsTabState, render_deaths_tab};
 use crate::ui::tab_dps::{DpsTabState, render_dps_tab};
@@ -49,7 +52,13 @@ pub struct SummaryUiState {
     last_report_key: Option<CacheKey>,
     copied_until: Option<Instant>,
     html_copied_until: Option<Instant>,
+    dps_copied_until: Option<Instant>,
+    wingman_copied_until: Option<Instant>,
+    last_clipboard_seq: u64,
     shell_error: Option<String>,
+    manual_guide_linux: bool,
+    manual_ei_path: String,
+    ei_path_synced_rev: u64,
 }
 
 pub fn render_summary(
@@ -61,12 +70,33 @@ pub fn render_summary(
     if state.confirming_delete_key.as_ref() != snap.active_key.as_ref() {
         state.confirming_delete_key = None;
         state.html_copied_until = None;
+        state.dps_copied_until = None;
+        state.wingman_copied_until = None;
+    }
+    if let Some((seq, target, ref url)) = snap.pending_clipboard_copy
+        && seq > state.last_clipboard_seq
+    {
+        state.last_clipboard_seq = seq;
+        ui.set_clipboard_text(url);
+        let until = Some(Instant::now() + Duration::from_secs(2));
+        match target {
+            ClipboardTarget::DpsReport => state.dps_copied_until = until,
+            ClipboardTarget::Wingman => state.wingman_copied_until = until,
+        }
     }
     if state.last_report_key != snap.active_key {
         state.selected_phase = 0;
         state.deaths.reset_expansions();
         state.mechanics.reset_selection();
         state.last_report_key.clone_from(&snap.active_key);
+    }
+    if !ui.is_any_item_active() && state.ei_path_synced_rev != snap.config_revision {
+        state.ei_path_synced_rev = snap.config_revision;
+        state.manual_ei_path = snap
+            .config
+            .custom_ei_path
+            .as_ref()
+            .map_or_default(|p| p.to_string_lossy().into_owned());
     }
 
     let selected_entry = snap
@@ -84,6 +114,24 @@ pub fn render_summary(
 
     if let Some(err) = &snap.delete_error {
         ui.text_colored(COLOR_WIPE, format!("Delete failed: {err}"));
+    }
+    if let (Some(entry), Some((err_key, err))) = (selected_entry, &snap.dps_upload_error)
+        && err_key == &entry.key
+    {
+        ui.text_colored(COLOR_WIPE, err);
+        ui.same_line_with_spacing(0.0, 8.0);
+        if ui.small_button("Dismiss##dismiss_dps_err") {
+            send_command(EngineCommand::DismissUploadError);
+        }
+    }
+    if let (Some(entry), Some((err_key, err))) = (selected_entry, &snap.wingman_error)
+        && err_key == &entry.key
+    {
+        ui.text_colored(COLOR_WIPE, err);
+        ui.same_line_with_spacing(0.0, 8.0);
+        if ui.small_button("Dismiss##dismiss_wingman_err") {
+            send_command(EngineCommand::DismissWingmanError);
+        }
     }
     let show_transient_parse_error = selected_entry.is_none_or(|e| e.parse_error.is_none());
     if show_transient_parse_error && let Some(err) = &snap.parse_error {
@@ -159,6 +207,223 @@ fn render_local_html_action(
     }
 }
 
+fn render_dps_report_action(
+    ui: &Ui<'_>,
+    state: &mut SummaryUiState,
+    snap: &UiSnapshot,
+    selected_entry: Option<&ArchiveEntry>,
+) {
+    let Some(entry) = selected_entry else {
+        let _ = status_action_button(
+            ui,
+            "##act_dps_report",
+            "dps.report",
+            ActionButtonState::Disabled,
+            "Select a combat log first",
+        );
+        return;
+    };
+
+    let uploading = snap.dps_uploading_key.as_ref() == Some(&entry.key);
+    let queued = snap.dps_queued_keys.contains(&entry.key);
+    let copy_armed = snap.dps_copy_armed_keys.contains(&entry.key);
+    let copied_recently = state
+        .dps_copied_until
+        .is_some_and(|until| Instant::now() < until);
+    let err_for_entry = snap
+        .dps_upload_error
+        .as_ref()
+        .filter(|(k, _)| k == &entry.key)
+        .map(|(_, msg)| msg.as_str());
+
+    let (btn_state, tooltip) = if uploading {
+        let tip = if copy_armed {
+            "Uploading to dps.report... (will copy link when done)"
+        } else {
+            "Uploading to dps.report... (click to copy link when ready)"
+        };
+        (ActionButtonState::BusyClickable, tip.to_owned())
+    } else if queued {
+        let tip = if copy_armed {
+            "Queued for dps.report upload... (will copy link when done)"
+        } else {
+            "Queued for dps.report upload... (click to copy link when ready)"
+        };
+        (ActionButtonState::BusyClickable, tip.to_owned())
+    } else if entry.dps_report_url.is_some() {
+        let tip = if copied_recently {
+            "Copied dps.report link to clipboard!".to_owned()
+        } else {
+            "Left-Click to open in browser\nRight-Click to copy dps.report link".to_owned()
+        };
+        (ActionButtonState::Ready, tip)
+    } else {
+        let base = if snap.config.open_after_generate {
+            "Click to upload to dps.report, copy link, and open in browser"
+        } else {
+            "Click to upload to dps.report and copy link"
+        };
+        let tip = match err_for_entry {
+            Some(err) => format!("{base}\nLast error: {err}"),
+            None => base.to_owned(),
+        };
+        (ActionButtonState::Idle, tip)
+    };
+
+    match status_action_button(ui, "##act_dps_report", "dps.report", btn_state, &tooltip) {
+        ActionButtonClick::Left => {
+            if entry.dps_report_url.is_some() {
+                send_command(EngineCommand::UploadDpsReport {
+                    key: entry.key.clone(),
+                    open_after: true,
+                    copy_after: false,
+                });
+            } else {
+                send_command(EngineCommand::UploadDpsReport {
+                    key: entry.key.clone(),
+                    open_after: snap.config.open_after_generate,
+                    copy_after: true,
+                });
+            }
+        }
+        ActionButtonClick::Right => {
+            if let Some(url) = entry.dps_report_url.as_deref() {
+                ui.set_clipboard_text(url);
+                state.dps_copied_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+        ActionButtonClick::None => {}
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_wingman_action(
+    ui: &Ui<'_>,
+    state: &mut SummaryUiState,
+    snap: &UiSnapshot,
+    selected_entry: Option<&ArchiveEntry>,
+    ei_ready: bool,
+) {
+    let Some(entry) = selected_entry else {
+        let _ = status_action_button(
+            ui,
+            "##act_wingman",
+            "Wingman",
+            ActionButtonState::Disabled,
+            "Select a combat log first",
+        );
+        return;
+    };
+
+    let uploading = snap.wingman_uploading_key.as_ref() == Some(&entry.key);
+    let polling = snap.wingman_polling_keys.contains(&entry.key);
+    let queued = snap.wingman_queued_keys.contains(&entry.key);
+    let copy_armed = snap.wingman_copy_armed_keys.contains(&entry.key);
+    let uploaded = entry.wingman_imported || entry.wingman_url.is_some();
+    let unsupported = matches!(
+        entry.category,
+        EncounterCategory::WvW | EncounterCategory::Golem
+    );
+    let copied_recently = state
+        .wingman_copied_until
+        .is_some_and(|until| Instant::now() < until);
+    let err_for_entry = snap
+        .wingman_error
+        .as_ref()
+        .filter(|(k, _)| k == &entry.key)
+        .map(|(_, msg)| msg.as_str());
+
+    let (btn_state, tooltip) = if uploading {
+        let tip = if copy_armed {
+            "Uploading to GW2 Wingman... (will copy link when done)"
+        } else {
+            "Uploading to GW2 Wingman... (click to copy link when ready)"
+        };
+        (ActionButtonState::BusyClickable, tip.to_owned())
+    } else if polling {
+        let tip = if copy_armed {
+            "Uploaded - resolving Wingman link... (will copy link when done)"
+        } else {
+            "Uploaded - resolving Wingman link... (click to copy link when ready)"
+        };
+        (ActionButtonState::BusyClickable, tip.to_owned())
+    } else if queued {
+        let tip = if copy_armed {
+            "Queued for GW2 Wingman upload... (will copy link when done)"
+        } else {
+            "Queued for GW2 Wingman upload... (click to copy link when ready)"
+        };
+        (ActionButtonState::BusyClickable, tip.to_owned())
+    } else if uploaded {
+        let tip = if copied_recently {
+            "Copied Wingman link to clipboard!".to_owned()
+        } else if entry.wingman_url.is_some() {
+            "Left-Click to open on GW2 Wingman\nRight-Click to copy Wingman link".to_owned()
+        } else {
+            "Uploaded to GW2 Wingman (indexing)\nLeft-Click to resolve link & open\nRight-Click to resolve & copy link".to_owned()
+        };
+        (ActionButtonState::Ready, tip)
+    } else if unsupported {
+        (
+            ActionButtonState::Disabled,
+            "GW2 Wingman does not support WvW or Golem logs".to_owned(),
+        )
+    } else if ei_ready {
+        let base = if snap.config.open_after_generate {
+            "Click to upload directly to GW2 Wingman, copy link, and open in browser"
+        } else {
+            "Click to upload directly to GW2 Wingman and copy link"
+        };
+        let tip = match err_for_entry {
+            Some(err) => format!("{base}\nLast error: {err}"),
+            None => base.to_owned(),
+        };
+        (ActionButtonState::Idle, tip)
+    } else {
+        (
+            ActionButtonState::Disabled,
+            "Install Elite Insights to upload directly to GW2 Wingman".to_owned(),
+        )
+    };
+
+    match status_action_button(ui, "##act_wingman", "Wingman", btn_state, &tooltip) {
+        ActionButtonClick::Left => {
+            if uploaded && entry.wingman_url.is_some() {
+                send_command(EngineCommand::UploadWingman {
+                    key: entry.key.clone(),
+                    open_after: true,
+                    copy_after: false,
+                });
+            } else if uploaded {
+                send_command(EngineCommand::UploadWingman {
+                    key: entry.key.clone(),
+                    open_after: true,
+                    copy_after: true,
+                });
+            } else {
+                send_command(EngineCommand::UploadWingman {
+                    key: entry.key.clone(),
+                    open_after: snap.config.open_after_generate,
+                    copy_after: true,
+                });
+            }
+        }
+        ActionButtonClick::Right => {
+            if let Some(url) = entry.wingman_url.as_deref() {
+                ui.set_clipboard_text(url);
+                state.wingman_copied_until = Some(Instant::now() + Duration::from_secs(2));
+            } else if uploaded && !uploading && !polling && !queued {
+                send_command(EngineCommand::UploadWingman {
+                    key: entry.key.clone(),
+                    open_after: false,
+                    copy_after: true,
+                });
+            }
+        }
+        ActionButtonClick::None => {}
+    }
+}
+
 fn render_top_toolbar(
     ui: &Ui<'_>,
     state: &mut SummaryUiState,
@@ -168,8 +433,12 @@ fn render_top_toolbar(
 ) -> SummaryAction {
     let ei_ready = matches!(snap.ei_status, Some(EiRuntimeStatus::Ready { .. }));
 
-    // Left group: Local HTML action (dps.report and wingman hidden until Step 4.5)
+    // Left group: Local HTML + dps.report + Wingman
     render_local_html_action(ui, state, snap, selected_entry, ei_ready);
+    ui.same_line_with_spacing(0.0, 6.0);
+    render_dps_report_action(ui, state, snap, selected_entry);
+    ui.same_line_with_spacing(0.0, 6.0);
+    render_wingman_action(ui, state, snap, selected_entry, ei_ready);
 
     // Right group: Pin toggle + inline Delete confirmation + Dock/Undock button
     let btn_h = ui.frame_height();
@@ -333,14 +602,22 @@ fn render_encounter_banner(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_body(
     ui: &Ui<'_>,
     state: &mut SummaryUiState,
     snap: &UiSnapshot,
     selected_entry: Option<&ArchiveEntry>,
 ) {
+    let dotnet_ready = matches!(snap.dotnet_status, Some(DotNetRuntimeStatus::Ready { .. }));
+    let ei_ready = matches!(snap.ei_status, Some(EiRuntimeStatus::Ready { .. }));
+
     let Some(entry) = selected_entry else {
-        render_centered_message(ui, "Select a log on the left or finish an encounter.", None);
+        if snap.startup_complete && (!dotnet_ready || !ei_ready) {
+            render_setup_checklist(ui, state, snap);
+        } else {
+            render_centered_message(ui, "Select a log on the left or finish an encounter.", None);
+        }
         return;
     };
 
@@ -415,19 +692,30 @@ fn render_body(
         return;
     }
 
+    if snap.dotnet_status.is_none() || snap.ei_status.is_none() {
+        render_centered_spinner(
+            ui,
+            "Checking .NET 10 and Elite Insights...",
+            "Probing runtime health",
+        );
+        return;
+    }
+
     match &snap.ei_status {
-        None => render_centered_spinner(ui, "Checking Elite Insights...", "Probing runtime health"),
+        None => render_centered_spinner(
+            ui,
+            "Checking .NET 10 and Elite Insights...",
+            "Probing runtime health",
+        ),
         Some(EiRuntimeStatus::Ready { .. }) => {
             render_centered_parse_prompt(ui, &entry.key);
         }
-        Some(EiRuntimeStatus::NotInstalled) => {
-            render_centered_not_installed(ui, snap.ei_install_in_progress);
-        }
-        Some(EiRuntimeStatus::DotNetMissing { .. }) => {
-            render_centered_dotnet_missing(ui, state);
-        }
-        Some(EiRuntimeStatus::LaunchFailed { details }) => {
-            render_centered_launch_failed(ui, details);
+        Some(
+            EiRuntimeStatus::NotInstalled
+            | EiRuntimeStatus::DotNetMissing { .. }
+            | EiRuntimeStatus::LaunchFailed { .. },
+        ) => {
+            render_setup_checklist(ui, state, snap);
         }
     }
 }
@@ -554,135 +842,214 @@ fn render_centered_parse_prompt(ui: &Ui<'_>, key: &CacheKey) {
     }
 }
 
-fn render_centered_not_installed(ui: &Ui<'_>, installing: bool) {
+const COLOR_WARN_SETUP: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
+
+fn render_setup_checklist(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSnapshot) {
     let avail = ui.content_region_avail();
-    let cur = ui.cursor_pos();
-    ui.set_cursor_pos([cur[0], cur[1] + ((avail[1] - 80.0) * 0.40).max(16.0)]);
+    let content_w = avail[0].clamp(260.0, 560.0);
+    let pad_x = ((avail[0] - content_w) * 0.5).max(8.0);
 
-    let title = "Elite Insights is not installed";
-    let tw = ui.calc_text_size(title)[0];
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - tw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    ui.text(title);
+    ui.dummy([0.0, 14.0]);
+    ui.set_cursor_pos([ui.cursor_pos()[0] + pad_x, ui.cursor_pos()[1]]);
+    ChildWindow::new("##setup_checklist_card")
+        .size([content_w, (avail[1] - 20.0).max(160.0)])
+        .border(false)
+        .build(ui, || {
+            ui.text("Parser Setup");
+            ui.text_wrapped(
+                "Local DPS summaries, offline HTML, and Wingman uploads require .NET 10 and Elite Insights. dps.report uploads work without them.",
+            );
+            ui.dummy([0.0, 6.0]);
+            ui.separator();
+            ui.dummy([0.0, 4.0]);
 
-    let sub = "Install Elite Insights to parse DPS summaries and local HTML reports.";
-    let sw = ui.calc_text_size(sub)[0];
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - sw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    ui.text_colored(COLOR_TEXT_MUTED, sub);
-    ui.dummy([0.0, 8.0]);
+            render_setup_step_dotnet(ui, state, snap);
+            ui.dummy([0.0, 6.0]);
+            ui.separator();
+            ui.dummy([0.0, 4.0]);
 
-    let row_w = if installing { 175.0 } else { 205.0 };
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - row_w) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    if installing {
-        render_busy_pill(ui, "##install_ei_busy", "Installing Elite Insights...");
-    } else {
-        if accent_button(ui, "Install Elite Insights") {
-            send_command(EngineCommand::InstallOrUpdateEi);
+            render_setup_step_ei(ui, state, snap);
+        });
+}
+
+fn format_dotnet_ready_label(source: DotNetActiveSource, version: Option<&str>) -> String {
+    let ver = version.unwrap_or("10.x");
+    match source {
+        DotNetActiveSource::Managed => format!("Managed (v{ver})"),
+        DotNetActiveSource::ManualSystem => format!("Manual (System v{ver})"),
+        DotNetActiveSource::ManualCustom => format!("Manual (Custom v{ver})"),
+    }
+}
+
+fn format_ei_ready_label(source: EiInstallMode, version: Option<&str>) -> String {
+    let ver = version.unwrap_or("unknown");
+    match source {
+        EiInstallMode::Managed => format!("Managed ({ver})"),
+        EiInstallMode::Manual => format!("Manual ({ver})"),
+    }
+}
+
+fn render_setup_step_dotnet(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSnapshot) {
+    match &snap.dotnet_status {
+        None => {
+            ui.text_disabled("Step 1: Checking .NET 10 Runtime...");
         }
-        ui.same_line_with_spacing(0.0, 6.0);
-        if ui.button("Re-check") {
-            send_command(EngineCommand::ProbeEiHealth);
+        Some(DotNetRuntimeStatus::Ready {
+            source, version, ..
+        }) => {
+            let label = format_dotnet_ready_label(*source, version.as_deref());
+            ui.text_colored(
+                COLOR_KILL,
+                format!("[OK] Step 1: .NET 10 Runtime - {label}"),
+            );
+        }
+        Some(DotNetRuntimeStatus::Missing { details, .. }) => {
+            ui.text_colored(COLOR_WARN_SETUP, "Step 1: .NET 10 Runtime (Required)");
+            ui.text_colored(COLOR_TEXT_MUTED, details);
+            ui.dummy([0.0, 4.0]);
+
+            ui.text("Option A: Automatic addon-scoped install");
+            ui.text_wrapped(
+                "Downloads Microsoft .NET 10 Runtime (~28 MB, SHA-512 verified) into MistLog's addon folder.",
+            );
+            if snap.dotnet_install_in_progress {
+                render_busy_pill(ui, "##setup_dotnet_busy", "Installing .NET 10...");
+            } else if accent_button(ui, "Install .NET 10 via MistLog") {
+                send_command(EngineCommand::InstallOrUpdateDotNet);
+            }
+
+            ui.dummy([0.0, 6.0]);
+            ui.text("Option B: Manual installation");
+            ui.same_line_with_spacing(0.0, 10.0);
+            let mut is_windows = !state.manual_guide_linux;
+            if segmented_toggle_pair(
+                ui,
+                "##dotnet_guide_win",
+                "Windows",
+                "Show Windows instructions",
+                "##dotnet_guide_linux",
+                "Linux (Proton / Wine)",
+                "Show Linux Proton/Wine instructions",
+                &mut is_windows,
+            ) {
+                state.manual_guide_linux = !is_windows;
+            }
+
+            if state.manual_guide_linux {
+                ui.text_wrapped(
+                    "1. Install the Windows x64 .NET 10.0 Runtime into your GW2 Proton/Wine prefix (or extract the win-x64 zip and set its folder in Settings).\n2. Click Re-check below.",
+                );
+            } else {
+                ui.text_wrapped(
+                    "1. Download and run the .NET 10.0 Runtime (x64) installer from Microsoft.\n2. Click Re-check below (or set a custom folder in Settings).",
+                );
+            }
+
+            if ui.button("Open .NET 10 Download##setup_dotnet_dl") {
+                match open_in_shell(DOTNET_DOWNLOAD_URL) {
+                    Ok(()) => state.shell_error = None,
+                    Err(err) => state.shell_error = Some(err.to_string()),
+                }
+            }
+            ui.same_line_with_spacing(0.0, 6.0);
+            if ui.button("Copy Link##setup_dotnet_copy") {
+                ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
+                state.copied_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+            ui.same_line_with_spacing(0.0, 6.0);
+            if ui.button("Re-check##setup_dotnet_recheck") {
+                send_command(EngineCommand::ProbeEiHealth);
+            }
+
+            if state
+                .copied_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                ui.same_line_with_spacing(0.0, 6.0);
+                ui.text_colored(COLOR_KILL, "Copied!");
+            }
+            if let Some(msg) = &snap.dotnet_action_message {
+                ui.text_wrapped(msg);
+            }
+            if let Some(err) = &state.shell_error {
+                ui.text_colored(COLOR_WIPE, err);
+            }
         }
     }
 }
 
-fn render_centered_dotnet_missing(ui: &Ui<'_>, state: &mut SummaryUiState) {
-    let avail = ui.content_region_avail();
-    let cur = ui.cursor_pos();
-    ui.set_cursor_pos([cur[0], cur[1] + ((avail[1] - 90.0) * 0.40).max(16.0)]);
-
-    let title = ".NET 10 runtime required to parse logs";
-    let tw = ui.calc_text_size(title)[0];
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - tw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    ui.text_colored(COLOR_WIPE, title);
-
-    let sub = "Install Windows .NET 10 runtime (or inside your Proton/Wine prefix), then Re-check.";
-    let sw = ui.calc_text_size(sub)[0];
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - sw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    ui.text_colored(COLOR_TEXT_MUTED, sub);
-    ui.dummy([0.0, 8.0]);
-
-    let row_w = 300.0;
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - row_w) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    if accent_button(ui, "Open .NET 10 Download") {
-        match open_in_shell(DOTNET_DOWNLOAD_URL) {
-            Ok(()) => state.shell_error = None,
-            Err(err) => state.shell_error = Some(err.to_string()),
+fn render_setup_step_ei(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSnapshot) {
+    match &snap.ei_status {
+        None => {
+            ui.text_disabled("Step 2: Checking Elite Insights...");
         }
-    }
-    ui.same_line_with_spacing(0.0, 6.0);
-    if ui.button("Copy Link") {
-        ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
-        state.copied_until = Some(Instant::now() + Duration::from_secs(2));
-    }
-    ui.same_line_with_spacing(0.0, 6.0);
-    if ui.button("Re-check") {
-        send_command(EngineCommand::ProbeEiHealth);
-    }
+        Some(EiRuntimeStatus::Ready {
+            version, source, ..
+        }) => {
+            let label = format_ei_ready_label(*source, version.as_deref());
+            ui.text_colored(COLOR_KILL, format!("[OK] Step 2: Elite Insights - {label}"));
+        }
+        Some(EiRuntimeStatus::DotNetMissing { .. }) => {
+            ui.text_colored(
+                COLOR_WARN_SETUP,
+                "Step 2: Elite Insights is installed (waiting for Step 1: .NET 10 Runtime).",
+            );
+        }
+        Some(EiRuntimeStatus::LaunchFailed { details }) => {
+            ui.text_colored(COLOR_WIPE, "Step 2: Elite Insights failed to start");
+            ui.text_wrapped(details);
+            if ui.button("Re-check##setup_ei_launch_recheck") {
+                send_command(EngineCommand::ProbeEiHealth);
+            }
+        }
+        Some(EiRuntimeStatus::NotInstalled) => {
+            ui.text_colored(COLOR_WARN_SETUP, "Step 2: Elite Insights (GW2EICLI)");
+            ui.dummy([0.0, 4.0]);
 
-    if state
-        .copied_until
-        .is_some_and(|until| Instant::now() < until)
-    {
-        ui.dummy([0.0, 4.0]);
-        let cw = ui.calc_text_size("Link copied to clipboard")[0];
-        ui.set_cursor_pos([
-            cur[0] + ((avail[0] - cw) * 0.5).max(0.0),
-            ui.cursor_pos()[1],
-        ]);
-        ui.text_colored(COLOR_KILL, "Link copied to clipboard");
-    }
-    if let Some(err) = &state.shell_error {
-        ui.text_colored(COLOR_WIPE, err);
-    }
-}
+            ui.text("Option A: Automatic addon-scoped install (Recommended)");
+            ui.text_wrapped(
+                "Downloads official GW2EICLI from GitHub (SHA-256 verified) into MistLog's addon folder.",
+            );
+            if snap.ei_install_in_progress {
+                render_busy_pill(ui, "##setup_ei_busy", "Installing Elite Insights...");
+            } else if accent_button(ui, "Install Elite Insights via MistLog") {
+                send_command(EngineCommand::InstallOrUpdateEi);
+            }
 
-fn render_centered_launch_failed(ui: &Ui<'_>, details: &str) {
-    let avail = ui.content_region_avail();
-    let cur = ui.cursor_pos();
-    ui.set_cursor_pos([cur[0], cur[1] + ((avail[1] - 80.0) * 0.40).max(16.0)]);
+            ui.dummy([0.0, 6.0]);
+            ui.text("Option B: Manual installation");
+            ui.text_wrapped("Point MistLog to an existing GuildWars2EliteInsights-CLI.exe:");
+            let input_w = (ui.content_region_avail()[0] - 90.0).clamp(160.0, 380.0);
+            let _w = ui.push_item_width(input_w);
+            let _ = ui
+                .input_text("##setup_manual_ei_path", &mut state.manual_ei_path)
+                .hint("C:\\path\\to\\GuildWars2EliteInsights-CLI.exe")
+                .build();
+            let committed = ui.is_item_deactivated_after_edit();
+            ui.same_line_with_spacing(0.0, 6.0);
+            let use_clicked = ui.button("Use Path##setup_use_ei_path");
+            if (use_clicked || committed) && !state.manual_ei_path.trim().is_empty() {
+                let mut next = snap.config.clone();
+                next.ei_mode = EiInstallMode::Manual;
+                next.custom_ei_path = Some(std::path::PathBuf::from(state.manual_ei_path.trim()));
+                send_command(EngineCommand::ApplyConfig(next));
+            }
 
-    let title = "Elite Insights failed to start";
-    let tw = ui.calc_text_size(title)[0];
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - tw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    ui.text_colored(COLOR_WIPE, title);
+            if ui.button("Open Releases##setup_ei_releases") {
+                match open_in_shell(EI_RELEASES_URL) {
+                    Ok(()) => state.shell_error = None,
+                    Err(err) => state.shell_error = Some(err.to_string()),
+                }
+            }
+            ui.same_line_with_spacing(0.0, 6.0);
+            if ui.button("Re-check##setup_ei_recheck") {
+                send_command(EngineCommand::ProbeEiHealth);
+            }
 
-    let short = details.lines().next().unwrap_or(details);
-    let sw = ui.calc_text_size(short)[0];
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - sw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    ui.text_colored(COLOR_TEXT_MUTED, short);
-    ui.dummy([0.0, 8.0]);
-
-    let bw = ui.calc_text_size("Re-check")[0] + 16.0;
-    ui.set_cursor_pos([
-        cur[0] + ((avail[0] - bw) * 0.5).max(0.0),
-        ui.cursor_pos()[1],
-    ]);
-    if ui.button("Re-check") {
-        send_command(EngineCommand::ProbeEiHealth);
+            if let Some(msg) = &snap.ei_action_message {
+                ui.text_wrapped(msg);
+            }
+        }
     }
 }
 

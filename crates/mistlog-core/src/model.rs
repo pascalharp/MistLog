@@ -7,7 +7,7 @@ use crate::constants::{
     COLOR_RANGER, COLOR_REVENANT, COLOR_THIEF, COLOR_UNKNOWN, COLOR_WARRIOR,
 };
 
-pub const CACHE_SCHEMA_VERSION: u32 = 8;
+pub const CACHE_SCHEMA_VERSION: u32 = 9;
 
 /// Typed Guild Wars 2 core profession or elite specialization (including *Visions of Eternity*).
 ///
@@ -306,6 +306,7 @@ pub struct EncounterMeta {
     pub arc_version: String,
     pub ei_version: String,
     pub recorded_by: String,
+    pub recorded_account: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

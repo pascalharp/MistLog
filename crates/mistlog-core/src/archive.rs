@@ -40,6 +40,7 @@ pub struct ArchiveEntry {
     pub pinned: bool,
     pub dps_report_url: Option<String>,
     pub wingman_imported: bool,
+    pub wingman_url: Option<String>,
     pub parse_error: Option<String>,
     pub outcome: Option<CachedOutcome>,
 }
@@ -286,6 +287,7 @@ mod tests {
             pinned: true,
             dps_report_url: None,
             wingman_imported: false,
+            wingman_url: None,
             parse_error: None,
             outcome: None,
         };
@@ -373,6 +375,7 @@ mod tests {
             pinned: false,
             dps_report_url: None,
             wingman_imported: false,
+            wingman_url: None,
             parse_error: None,
             outcome: None,
         };

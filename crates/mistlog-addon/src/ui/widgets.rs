@@ -186,6 +186,7 @@ pub fn align_right_on_same_line(ui: &Ui<'_>, item_width: f32, min_gap: f32) {
 pub enum ActionButtonState {
     Idle,
     Busy,
+    BusyClickable,
     Ready,
     Disabled,
 }
@@ -219,7 +220,17 @@ fn status_button_palette(
             [0.32, 0.34, 0.38, 0.75],
             [0.80, 0.82, 0.86, 1.0],
         ),
-        ActionButtonState::Busy => (
+        ActionButtonState::BusyClickable if active => (
+            [0.24, 0.34, 0.48, 0.95],
+            COLOR_ACCENT_HOVER,
+            [1.0, 1.0, 1.0, 1.0],
+        ),
+        ActionButtonState::BusyClickable if hovered => (
+            [0.22, 0.30, 0.42, 0.92],
+            COLOR_ACCENT_HOVER,
+            [0.98, 0.99, 1.0, 1.0],
+        ),
+        ActionButtonState::Busy | ActionButtonState::BusyClickable => (
             [0.18, 0.24, 0.34, 0.90],
             COLOR_ACCENT,
             [0.95, 0.97, 1.0, 1.0],
@@ -254,7 +265,10 @@ pub fn status_action_button(
     let icon_w = 10.0_f32;
     let gap = 5.0_f32;
     let text_size = ui.calc_text_size(label);
-    let has_icon = matches!(state, ActionButtonState::Busy | ActionButtonState::Ready);
+    let has_icon = matches!(
+        state,
+        ActionButtonState::Busy | ActionButtonState::BusyClickable | ActionButtonState::Ready
+    );
     let content_w = if has_icon {
         icon_w + gap + text_size[0]
     } else {
@@ -282,7 +296,7 @@ pub fn status_action_button(
     let start_x = pos[0] + (width - content_w) * 0.5;
     let cy = pos[1] + frame_h * 0.5;
     match state {
-        ActionButtonState::Busy => {
+        ActionButtonState::Busy | ActionButtonState::BusyClickable => {
             draw_spinner_at(
                 &draw,
                 ui.time(),
@@ -337,8 +351,19 @@ pub fn status_action_button(
         ui.tooltip_text(tooltip);
     }
 
+    map_action_button_click(state, left_clicked, right_clicked)
+}
+
+fn map_action_button_click(
+    state: ActionButtonState,
+    left_clicked: bool,
+    right_clicked: bool,
+) -> ActionButtonClick {
     match state {
-        ActionButtonState::Disabled | ActionButtonState::Busy => ActionButtonClick::None,
+        ActionButtonState::BusyClickable if left_clicked => ActionButtonClick::Left,
+        ActionButtonState::Disabled
+        | ActionButtonState::Busy
+        | ActionButtonState::BusyClickable => ActionButtonClick::None,
         ActionButtonState::Idle | ActionButtonState::Ready => {
             if left_clicked {
                 ActionButtonClick::Left

@@ -138,6 +138,7 @@ impl RawLifecycleEvent {
 ///         arc_version: String::new(),
 ///         ei_version: String::new(),
 ///         recorded_by: String::new(),
+///         recorded_account: String::new(),
 ///     },
 ///     players: vec![PlayerInfo {
 ///         name: "Alice".to_owned(),
@@ -543,6 +544,7 @@ mod tests {
                 arc_version: String::new(),
                 ei_version: String::new(),
                 recorded_by: String::new(),
+                recorded_account: String::new(),
             },
             players: vec![player("Alice", 1), player("Bob", 1), player("Cara", 2)],
             phases: vec![

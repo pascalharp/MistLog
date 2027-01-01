@@ -52,6 +52,33 @@ fn open_in_shell_impl(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` only for HTTPS URLs hosted on official `dps.report` domains
+/// with no embedded credentials.
+pub fn is_trusted_dps_report_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("dps.report" | "a.dps.report" | "b.dps.report")
+        )
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+/// Returns `true` only for HTTPS URLs hosted on `gw2wingman.nevermindcreations.de`
+/// with no embedded credentials.
+pub fn is_trusted_wingman_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str() == Some("gw2wingman.nevermindcreations.de")
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +90,45 @@ mod tests {
             open_in_shell("https://example.com/\0bad"),
             Err(MistLogError::Config(_))
         ));
+    }
+
+    #[test]
+    fn validates_trusted_dps_report_urls() {
+        assert!(is_trusted_dps_report_url("https://dps.report/abc123"));
+        assert!(is_trusted_dps_report_url("https://a.dps.report/abc123"));
+        assert!(is_trusted_dps_report_url("https://b.dps.report/abc123"));
+        assert!(is_trusted_dps_report_url("  https://dps.report/abc123  "));
+
+        assert!(!is_trusted_dps_report_url("http://dps.report/abc123"));
+        assert!(!is_trusted_dps_report_url(
+            "file:///C:/Windows/System32/calc.exe"
+        ));
+        assert!(!is_trusted_dps_report_url("https://evil.example.com/phish"));
+        assert!(!is_trusted_dps_report_url(
+            "https://user:pass@dps.report/abc123"
+        ));
+        assert!(!is_trusted_dps_report_url(""));
+    }
+
+    #[test]
+    fn validates_trusted_wingman_urls() {
+        assert!(is_trusted_wingman_url(
+            "https://gw2wingman.nevermindcreations.de/log/abc123"
+        ));
+        assert!(is_trusted_wingman_url(
+            "  https://gw2wingman.nevermindcreations.de/  "
+        ));
+
+        assert!(!is_trusted_wingman_url(
+            "http://gw2wingman.nevermindcreations.de/log/abc123"
+        ));
+        assert!(!is_trusted_wingman_url(
+            "file:///C:/Windows/System32/calc.exe"
+        ));
+        assert!(!is_trusted_wingman_url("https://evil.example.com/log/abc"));
+        assert!(!is_trusted_wingman_url(
+            "https://user:pass@gw2wingman.nevermindcreations.de/log/abc"
+        ));
+        assert!(!is_trusted_wingman_url(""));
     }
 }

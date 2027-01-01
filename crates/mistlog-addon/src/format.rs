@@ -62,14 +62,8 @@ pub fn format_u64_thousands(value: u64) -> String {
     out
 }
 
-pub fn format_res_cell(outcome: &CachedOutcome) -> String {
-    if outcome.success {
-        "KILL".to_owned()
-    } else if let Some(hp) = outcome.wipe_hp_percent {
-        format!("{hp:.0}%")
-    } else {
-        "WIPE".to_owned()
-    }
+pub fn format_res_cell(outcome: &CachedOutcome) -> &'static str {
+    if outcome.success { "KILL" } else { "WIPE" }
 }
 
 pub fn format_banner_outcome(
@@ -537,7 +531,7 @@ mod tests {
         };
 
         assert_eq!(format_res_cell(&kill), "KILL");
-        assert_eq!(format_res_cell(&low_wipe), "18%");
+        assert_eq!(format_res_cell(&low_wipe), "WIPE");
         assert_eq!(format_res_cell(&unknown_wipe), "WIPE");
         assert_eq!(format_banner_outcome(true, None, None), "KILL");
         assert_eq!(

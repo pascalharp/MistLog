@@ -12,7 +12,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, EiInstallMode};
 use crate::constants::{EI_ASSET_NAME, EI_REPO, EI_VERSION_FILE, GITHUB_API_BASE_URL, USER_AGENT};
 use crate::error::{MistLogError, Result};
 
@@ -24,6 +24,7 @@ pub enum EiRuntimeStatus {
     Ready {
         executable: PathBuf,
         version: Option<String>,
+        source: EiInstallMode,
     },
     NotInstalled,
     DotNetMissing {
@@ -104,14 +105,49 @@ impl EiManager {
     }
 
     pub fn resolve_executable(&self, config: &AppConfig) -> Option<PathBuf> {
-        if let Some(custom) = &config.custom_ei_path
-            && custom.is_file()
-        {
-            return Some(custom.clone());
+        match config.ei_mode {
+            EiInstallMode::Managed => {
+                let candidate = default_executable_path(&self.ei_dir);
+                candidate.is_file().then_some(candidate)
+            }
+            EiInstallMode::Manual => config
+                .custom_ei_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .cloned(),
         }
+    }
 
-        let candidate = default_executable_path(&self.ei_dir);
-        candidate.is_file().then_some(candidate)
+    pub fn has_managed_install(&self) -> bool {
+        default_executable_path(&self.ei_dir).is_file()
+    }
+
+    /// Removes the managed `GW2EICLI` directory and any leftover staging/download artifacts.
+    /// Returns `Ok(true)` if the managed directory existed and was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MistLogError::IoPath`] if removing the managed directory fails.
+    pub fn remove_managed_install(&self) -> Result<bool> {
+        let parent = self
+            .ei_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir_name = self
+            .ei_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ei");
+        let _ = fs::remove_file(parent.join(format!("{dir_name}.download.zip")));
+        let _ = fs::remove_dir_all(parent.join(format!("{dir_name}.staging")));
+        let _ = fs::remove_dir_all(parent.join(format!("{dir_name}.backup")));
+
+        if !self.ei_dir.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&self.ei_dir).map_err(|err| MistLogError::io_path(&self.ei_dir, err))?;
+        Ok(true)
     }
 
     pub fn installed_version(&self) -> Option<String> {
@@ -239,12 +275,16 @@ impl EiManager {
         Ok(default_executable_path(&self.ei_dir))
     }
 
-    pub async fn probe_health(&self, config: &AppConfig) -> EiRuntimeStatus {
+    pub async fn probe_health(
+        &self,
+        config: &AppConfig,
+        dotnet_root: Option<&Path>,
+    ) -> EiRuntimeStatus {
         let Some(executable) = self.resolve_executable(config) else {
             return EiRuntimeStatus::NotInstalled;
         };
 
-        let mut cmd = build_invocation_command(&executable);
+        let mut cmd = build_invocation_command(&executable, dotnet_root);
         cmd.arg("-v")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -265,10 +305,15 @@ impl EiManager {
                 .map(str::trim)
                 .find(|line| line.starts_with('v') && line.len() > 1)
                 .map(ToOwned::to_owned);
-            let version = detected.or_else(|| self.installed_version());
+            let version = detected.or_else(|| {
+                (config.ei_mode == EiInstallMode::Managed)
+                    .then(|| self.installed_version())
+                    .flatten()
+            });
             return EiRuntimeStatus::Ready {
                 executable,
                 version,
+                source: config.ei_mode,
             };
         }
 
@@ -344,13 +389,17 @@ pub(crate) fn default_executable_path(ei_dir: &Path) -> PathBuf {
     ei_dir.join(crate::constants::EI_WINDOWS_EXE)
 }
 
-pub(crate) fn build_invocation_command(executable: &Path) -> Command {
+pub(crate) fn build_invocation_command(executable: &Path, dotnet_root: Option<&Path>) -> Command {
     let mut cmd = Command::new(executable);
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    if let Some(root) = dotnet_root {
+        cmd.env("DOTNET_ROOT", root);
+        cmd.env("DOTNET_MULTILEVEL_LOOKUP", "0");
+    }
     cmd
 }
 
-fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(out, "{byte:02x}");
@@ -358,7 +407,7 @@ fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+pub(crate) fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     fs::create_dir_all(dest_dir).map_err(|err| MistLogError::io_path(dest_dir, err))?;
     let file = fs::File::open(zip_path).map_err(|err| MistLogError::io_path(zip_path, err))?;
     let mut archive = ZipArchive::new(file)
@@ -395,7 +444,7 @@ fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn swap_directories(staging: &Path, target: &Path, backup: &Path) -> Result<()> {
+pub(crate) fn swap_directories(staging: &Path, target: &Path, backup: &Path) -> Result<()> {
     if backup.exists() {
         fs::remove_dir_all(backup).map_err(|err| MistLogError::io_path(backup, err))?;
     }
@@ -436,18 +485,37 @@ mod tests {
     }
 
     #[test]
-    fn resolve_executable_prefers_custom_override_when_present() {
+    fn resolve_executable_isolates_managed_and_manual_modes() {
         let dir = tempfile::tempdir().unwrap();
-        let custom = dir.path().join("custom-ei");
-        fs::write(&custom, b"bin").unwrap();
+        let ei_dir = dir.path().join("ei");
+        fs::create_dir_all(&ei_dir).unwrap();
+        let managed = default_executable_path(&ei_dir);
+        fs::write(&managed, b"managed").unwrap();
 
-        let mgr = EiManager::new(dir.path().join("ei")).unwrap();
-        let cfg = AppConfig {
+        let custom = dir.path().join("custom-ei.exe");
+        fs::write(&custom, b"custom").unwrap();
+
+        let mgr = EiManager::new(ei_dir).unwrap();
+        let managed_cfg = AppConfig {
+            ei_mode: EiInstallMode::Managed,
             custom_ei_path: Some(custom.clone()),
             ..AppConfig::default()
         };
+        assert_eq!(mgr.resolve_executable(&managed_cfg), Some(managed));
 
-        assert_eq!(mgr.resolve_executable(&cfg), Some(custom));
+        let manual_cfg = AppConfig {
+            ei_mode: EiInstallMode::Manual,
+            custom_ei_path: Some(custom.clone()),
+            ..AppConfig::default()
+        };
+        assert_eq!(mgr.resolve_executable(&manual_cfg), Some(custom));
+
+        let manual_missing = AppConfig {
+            ei_mode: EiInstallMode::Manual,
+            custom_ei_path: None,
+            ..AppConfig::default()
+        };
+        assert_eq!(mgr.resolve_executable(&manual_missing), None);
     }
 
     #[test]

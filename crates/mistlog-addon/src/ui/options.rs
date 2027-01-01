@@ -2,8 +2,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use mistlog_core::constants::DOTNET_DOWNLOAD_URL;
-use mistlog_core::{AppConfig, EiRuntimeStatus, LogDirSource, open_in_shell};
+use mistlog_core::constants::{DOTNET_DOWNLOAD_URL, EI_RELEASES_URL};
+use mistlog_core::{
+    AppConfig, DotNetActiveSource, DotNetInstallMode, DotNetRuntimeStatus, EiInstallMode,
+    EiRuntimeStatus, LogDirSource, open_in_shell,
+};
 use nexus::imgui::{TableColumnFlags, TableColumnSetup, TableFlags, TreeNodeFlags, Ui};
 
 use crate::state::{
@@ -17,9 +20,11 @@ use crate::ui::widgets::{
 
 const COLOR_WARN: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
 
+#[allow(clippy::struct_excessive_bools)]
 struct OptionsInputState {
     synced_revision: u64,
     custom_logs_dir: String,
+    custom_dotnet_root: String,
     custom_ei_path: String,
     max_auto_parse_mb: i32,
     max_backlog_parse_count: i32,
@@ -27,8 +32,12 @@ struct OptionsInputState {
     cache_max_entries: i32,
     cache_max_mb: i32,
     html_cache_max_mb: i32,
+    dps_report_user_token: String,
+    show_dps_token: bool,
+    token_copied_until: Option<Instant>,
     confirm_clear_reports: bool,
     confirm_clear_html: bool,
+    confirm_remove_dotnet: bool,
     copied_until: Option<Instant>,
     shell_error: Option<String>,
 }
@@ -38,6 +47,7 @@ impl OptionsInputState {
         Self {
             synced_revision: u64::MAX,
             custom_logs_dir: String::new(),
+            custom_dotnet_root: String::new(),
             custom_ei_path: String::new(),
             max_auto_parse_mb: 25,
             max_backlog_parse_count: 50,
@@ -45,8 +55,12 @@ impl OptionsInputState {
             cache_max_entries: 200,
             cache_max_mb: 100,
             html_cache_max_mb: 500,
+            dps_report_user_token: String::new(),
+            show_dps_token: false,
+            token_copied_until: None,
             confirm_clear_reports: false,
             confirm_clear_html: false,
+            confirm_remove_dotnet: false,
             copied_until: None,
             shell_error: None,
         }
@@ -56,6 +70,10 @@ impl OptionsInputState {
         self.synced_revision = revision;
         self.custom_logs_dir = cfg
             .custom_logs_dir
+            .as_ref()
+            .map_or_default(|p| p.to_string_lossy().into_owned());
+        self.custom_dotnet_root = cfg
+            .custom_dotnet_root
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         self.custom_ei_path = cfg
@@ -68,6 +86,7 @@ impl OptionsInputState {
         self.cache_max_entries = usize_to_i32(cfg.cache_max_entries);
         self.cache_max_mb = u64_to_i32(cfg.cache_max_mb);
         self.html_cache_max_mb = u64_to_i32(cfg.html_cache_max_mb);
+        self.dps_report_user_token = cfg.dps_report_user_token.clone().unwrap_or_default();
     }
 }
 
@@ -141,13 +160,19 @@ pub fn render_options_panel(ui: &Ui<'_>, show_window_shortcuts: bool) {
         }
         ui.separator();
 
-        render_status_and_folders(ui, snap, state);
+        render_status_and_folders(ui, snap);
+        ui.separator();
+
+        render_runtime_and_parser_section(ui, snap, state);
         ui.separator();
 
         render_auto_parse_section(ui, &snap.config, state);
         ui.separator();
 
         render_display_and_html_section(ui, &snap.config);
+        ui.separator();
+
+        render_uploads_section(ui, snap, state);
         ui.separator();
 
         render_storage_and_cache_section(ui, snap, state);
@@ -176,17 +201,35 @@ fn render_header_bar(ui: &Ui<'_>, snap: &UiSnapshot, show_window_shortcuts: bool
     }
 
     ui.same_line_with_spacing(0.0, 12.0);
-    let (ei_dot, ei_label) = match &snap.ei_status {
-        None => (COLOR_TEXT_MUTED, "Checking Elite Insights...".to_owned()),
-        Some(EiRuntimeStatus::Ready { version, .. }) => {
+    let (ei_dot, ei_label) = match (&snap.dotnet_status, &snap.ei_status) {
+        (_, None) => (COLOR_TEXT_MUTED, "Checking Parser...".to_owned()),
+        (
+            Some(DotNetRuntimeStatus::Ready {
+                version: dn_ver, ..
+            }),
+            Some(EiRuntimeStatus::Ready {
+                version: ei_ver, ..
+            }),
+        ) => {
+            let ei_v = ei_ver.as_deref().unwrap_or("unknown");
+            let dn_v = dn_ver.as_deref().unwrap_or("10.x");
+            (
+                COLOR_KILL,
+                format!("Parser Ready (EI {ei_v} | .NET {dn_v})"),
+            )
+        }
+        (_, Some(EiRuntimeStatus::Ready { version, .. })) => {
             let ver = version.as_deref().unwrap_or("unknown");
             (COLOR_KILL, format!("Elite Insights Ready ({ver})"))
         }
-        Some(EiRuntimeStatus::NotInstalled) => {
+        (Some(DotNetRuntimeStatus::Missing { .. }), _)
+        | (_, Some(EiRuntimeStatus::DotNetMissing { .. })) => {
+            (COLOR_WIPE, ".NET 10 Missing".to_owned())
+        }
+        (_, Some(EiRuntimeStatus::NotInstalled)) => {
             (COLOR_WARN, "Elite Insights Not Installed".to_owned())
         }
-        Some(EiRuntimeStatus::DotNetMissing { .. }) => (COLOR_WIPE, ".NET 10 Missing".to_owned()),
-        Some(EiRuntimeStatus::LaunchFailed { .. }) => {
+        (_, Some(EiRuntimeStatus::LaunchFailed { .. })) => {
             (COLOR_WIPE, "Elite Insights Error".to_owned())
         }
     };
@@ -224,7 +267,7 @@ fn render_header_bar(ui: &Ui<'_>, snap: &UiSnapshot, show_window_shortcuts: bool
     }
 }
 
-fn render_status_and_folders(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
+fn render_status_and_folders(ui: &Ui<'_>, snap: &UiSnapshot) {
     section_header(ui, "STATUS & FOLDERS");
 
     if let Some(_table) = ui.begin_table_with_flags("##status_table", 2, TableFlags::empty()) {
@@ -241,7 +284,6 @@ fn render_status_and_folders(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut Options
             ..TableColumnSetup::new("Value")
         });
 
-        // Row 1: Combat Logs
         ui.table_next_row();
         ui.table_next_column();
         ui.text_colored(COLOR_TEXT_MUTED, "Combat Logs");
@@ -261,45 +303,279 @@ fn render_status_and_folders(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut Options
         if let Some(err) = &snap.logs_error {
             ui.text_colored(COLOR_WIPE, err);
         }
-        ui.same_line_with_spacing(0.0, 10.0);
         if ui.button("Rescan Folder") {
             send_command(EngineCommand::RescanArchive);
         }
-
-        // Row 2: Elite Insights
-        ui.table_next_row();
-        ui.table_next_column();
-        ui.text_colored(COLOR_TEXT_MUTED, "Elite Insights");
-
-        ui.table_next_column();
-        render_ei_controls(ui, snap, state);
     }
 }
 
-fn render_ei_controls(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
-    match &snap.ei_status {
-        None => ui.text_disabled("Checking installation..."),
-        Some(EiRuntimeStatus::Ready { version, .. }) => {
-            let label = version.as_deref().unwrap_or("unknown version");
-            ui.text_colored(COLOR_KILL, format!("Ready ({label})"));
+fn render_runtime_and_parser_section(
+    ui: &Ui<'_>,
+    snap: &UiSnapshot,
+    state: &mut OptionsInputState,
+) {
+    section_header(ui, "RUNTIME & PARSER");
+
+    render_dotnet_settings(ui, snap, state);
+    ui.dummy([0.0, 6.0]);
+    render_ei_settings(ui, snap, state);
+}
+
+fn render_confirm_remove_button(ui: &Ui<'_>, tag: &str, confirming: &mut bool) -> bool {
+    if *confirming {
+        if danger_button(ui, &format!("Confirm Remove##{tag}")) {
+            *confirming = false;
+            return true;
         }
-        Some(EiRuntimeStatus::NotInstalled) => {
-            ui.text_colored(COLOR_WARN, "Not installed");
+        ui.same_line_with_spacing(0.0, 4.0);
+        if ui.button(format!("Cancel##{tag}")) {
+            *confirming = false;
         }
-        Some(EiRuntimeStatus::DotNetMissing { details, .. }) => {
-            ui.text_colored(COLOR_WIPE, ".NET 10 runtime missing");
-            if ui.collapsing_header("Details##dotnet_details", TreeNodeFlags::empty()) {
-                ui.text_wrapped(details);
-            }
+    } else if ui.button(format!("Remove##{tag}")) {
+        *confirming = true;
+    }
+    false
+}
+
+fn render_action_message(ui: &Ui<'_>, msg: &str) {
+    let color = if msg.starts_with("Verified:")
+        || msg.starts_with("Up to date")
+        || msg.starts_with("Installed")
+    {
+        COLOR_KILL
+    } else if msg.starts_with("Not ready")
+        || msg.starts_with("Launch failed")
+        || msg.starts_with("Install failed")
+        || msg.starts_with("Update check failed")
+        || msg.starts_with("Failed")
+    {
+        COLOR_WIPE
+    } else {
+        COLOR_TEXT_MUTED
+    };
+    ui.text_colored(color, msg);
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_dotnet_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
+    let cfg = &snap.config;
+    let (dot_color, status_text) = match &snap.dotnet_status {
+        None => (COLOR_TEXT_MUTED, "Checking...".to_owned()),
+        Some(DotNetRuntimeStatus::Ready {
+            source, version, ..
+        }) => {
+            let ver = version.as_deref().unwrap_or("10.x");
+            let mode = match source {
+                DotNetActiveSource::Managed => "Managed",
+                DotNetActiveSource::ManualSystem => "Manual (System)",
+                DotNetActiveSource::ManualCustom => "Manual (Custom)",
+            };
+            (COLOR_KILL, format!("Ready - {mode} v{ver}"))
         }
-        Some(EiRuntimeStatus::LaunchFailed { details }) => {
-            ui.text_colored(COLOR_WIPE, "Launch failed");
-            if ui.collapsing_header("Details##launch_details", TreeNodeFlags::empty()) {
-                ui.text_wrapped(details);
-            }
+        Some(DotNetRuntimeStatus::Missing { source, .. }) => {
+            let mode = match source {
+                DotNetActiveSource::Managed => "Managed",
+                DotNetActiveSource::ManualSystem => "Manual (System)",
+                DotNetActiveSource::ManualCustom => "Manual (Custom)",
+            };
+            (COLOR_WIPE, format!("Missing - {mode}"))
         }
+    };
+
+    ui.text(".NET 10 Runtime");
+    ui.same_line_with_spacing(0.0, 10.0);
+    status_dot(ui, dot_color);
+    ui.same_line_with_spacing(0.0, 2.0);
+    ui.text_colored(dot_color, &status_text);
+    if snap.dotnet_update_available
+        && let Some(rel) = &snap.dotnet_latest_release
+    {
+        ui.same_line_with_spacing(0.0, 10.0);
+        ui.text_colored(COLOR_WARN, format!("Update available: {}", rel.version));
     }
 
+    ui.indent_by(12.0);
+    let mut mode = cfg.dotnet_mode;
+    if ui.radio_button(
+        "Managed by MistLog##dotnet_managed",
+        &mut mode,
+        DotNetInstallMode::Managed,
+    ) && mode != cfg.dotnet_mode
+    {
+        let mut next = cfg.clone();
+        next.dotnet_mode = mode;
+        send_if_changed(cfg, next);
+    }
+
+    if cfg.dotnet_mode == DotNetInstallMode::Managed {
+        ui.indent_by(20.0);
+        if snap.dotnet_install_in_progress {
+            ui.text_disabled("Installing / updating .NET 10 runtime...");
+        } else {
+            let mut need_same_line = false;
+            if !snap.dotnet_managed_installed {
+                if ui.button("Install .NET 10##opts_dotnet_install") {
+                    send_command(EngineCommand::InstallOrUpdateDotNet);
+                }
+                need_same_line = true;
+            } else if snap.dotnet_update_available
+                && let Some(rel) = &snap.dotnet_latest_release
+            {
+                if ui.button(format!("Update to {}##opts_dotnet_update", rel.version)) {
+                    send_command(EngineCommand::InstallOrUpdateDotNet);
+                }
+                need_same_line = true;
+            }
+            if need_same_line {
+                ui.same_line_with_spacing(0.0, 6.0);
+            }
+            if ui.button("Check for Updates##opts_dotnet_check") {
+                send_command(EngineCommand::CheckDotNetUpdates);
+            }
+            ui.same_line_with_spacing(0.0, 6.0);
+            if snap.dotnet_verifying {
+                disabled_button_with_tooltip(ui, "Verifying...", "Probing .NET 10 runtime");
+            } else if ui.button("Verify##opts_dotnet_verify") {
+                send_command(EngineCommand::VerifyDotNet);
+            }
+        }
+        if let Some(msg) = &snap.dotnet_action_message {
+            render_action_message(ui, msg);
+        }
+        ui.unindent_by(20.0);
+    }
+
+    let mut mode = cfg.dotnet_mode;
+    if ui.radio_button(
+        "Manual (System / Custom Folder)##dotnet_manual",
+        &mut mode,
+        DotNetInstallMode::Manual,
+    ) && mode != cfg.dotnet_mode
+    {
+        let mut next = cfg.clone();
+        next.dotnet_mode = mode;
+        send_if_changed(cfg, next);
+    }
+
+    if cfg.dotnet_mode == DotNetInstallMode::Manual {
+        ui.indent_by(20.0);
+        ui.text_colored(COLOR_TEXT_MUTED, "Custom Folder");
+        ui.same_line_with_spacing(0.0, 8.0);
+        let input_w = (ui.content_region_avail()[0] - 140.0).clamp(150.0, 340.0);
+        let _w = ui.push_item_width(input_w);
+        let _ = ui
+            .input_text("##custom_dotnet_root", &mut state.custom_dotnet_root)
+            .hint("Leave blank to auto-detect system .NET 10")
+            .build();
+        let committed = ui.is_item_deactivated_after_edit();
+        ui.same_line_with_spacing(0.0, 6.0);
+        let clear_clicked = if state.custom_dotnet_root.trim().is_empty() {
+            disabled_button_with_tooltip(ui, "Clear", "Already using system auto-detection");
+            false
+        } else {
+            ui.button("Clear##clear_dotnet_root")
+        };
+        ui.same_line_with_spacing(0.0, 6.0);
+        if snap.dotnet_verifying {
+            disabled_button_with_tooltip(ui, "Verifying...", "Probing .NET 10 runtime");
+        } else if ui.button("Verify##opts_dotnet_manual_verify") {
+            send_command(EngineCommand::VerifyDotNet);
+        }
+        if clear_clicked {
+            state.custom_dotnet_root.clear();
+            let mut next = cfg.clone();
+            next.custom_dotnet_root = None;
+            send_if_changed(cfg, next);
+        } else if committed {
+            let mut next = cfg.clone();
+            next.custom_dotnet_root = opt_path(&state.custom_dotnet_root);
+            send_if_changed(cfg, next);
+        }
+
+        if matches!(
+            snap.dotnet_status,
+            Some(DotNetRuntimeStatus::Missing { .. })
+        ) {
+            if ui.button("Open .NET Download##opts_dotnet_dl") {
+                match open_in_shell(DOTNET_DOWNLOAD_URL) {
+                    Ok(()) => state.shell_error = None,
+                    Err(err) => state.shell_error = Some(err.to_string()),
+                }
+            }
+            ui.same_line_with_spacing(0.0, 6.0);
+            if ui.button("Copy Link##opts_dotnet_copy") {
+                ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
+                state.copied_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+            if state
+                .copied_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                ui.same_line_with_spacing(0.0, 6.0);
+                ui.text_colored(COLOR_KILL, "Copied!");
+            }
+        }
+
+        if snap.dotnet_managed_installed {
+            let ver = snap.dotnet_managed_version.as_deref().unwrap_or("unknown");
+            ui.text_colored(COLOR_TEXT_MUTED, format!("Managed copy on disk (v{ver})"));
+            ui.same_line_with_spacing(0.0, 8.0);
+            if render_confirm_remove_button(
+                ui,
+                "remove_dotnet_disk",
+                &mut state.confirm_remove_dotnet,
+            ) {
+                send_command(EngineCommand::RemoveManagedDotNet);
+            }
+        }
+
+        if let Some(msg) = &snap.dotnet_action_message {
+            render_action_message(ui, msg);
+        }
+        ui.unindent_by(20.0);
+    }
+
+    if let Some(err) = &state.shell_error {
+        ui.text_colored(COLOR_WIPE, err);
+    }
+    ui.unindent_by(12.0);
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_ei_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
+    let cfg = &snap.config;
+    let mode_label = match cfg.ei_mode {
+        EiInstallMode::Managed => "Managed",
+        EiInstallMode::Manual => "Manual",
+    };
+    let (dot_color, status_text) = match &snap.ei_status {
+        None => (COLOR_TEXT_MUTED, "Checking...".to_owned()),
+        Some(EiRuntimeStatus::Ready {
+            version, source, ..
+        }) => {
+            let ver = version.as_deref().unwrap_or("unknown");
+            let src = match source {
+                EiInstallMode::Managed => "Managed",
+                EiInstallMode::Manual => "Manual",
+            };
+            (COLOR_KILL, format!("Ready - {src} ({ver})"))
+        }
+        Some(EiRuntimeStatus::NotInstalled) => {
+            (COLOR_WARN, format!("Not installed - {mode_label}"))
+        }
+        Some(EiRuntimeStatus::DotNetMissing { .. }) => {
+            (COLOR_WIPE, format!(".NET 10 missing - {mode_label}"))
+        }
+        Some(EiRuntimeStatus::LaunchFailed { .. }) => {
+            (COLOR_WIPE, format!("Launch failed - {mode_label}"))
+        }
+    };
+
+    ui.text("Elite Insights (GW2EICLI)");
+    ui.same_line_with_spacing(0.0, 10.0);
+    status_dot(ui, dot_color);
+    ui.same_line_with_spacing(0.0, 2.0);
+    ui.text_colored(dot_color, &status_text);
     if snap.ei_update_available
         && let Some(release) = &snap.ei_latest_release
     {
@@ -310,67 +586,131 @@ fn render_ei_controls(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputSt
         );
     }
 
-    if snap.ei_install_in_progress {
-        ui.text_disabled("Installing / updating Elite Insights...");
-    } else {
-        let mut need_same_line = false;
-        if matches!(snap.ei_status, Some(EiRuntimeStatus::NotInstalled)) {
-            if ui.button("Install Elite Insights") {
-                send_command(EngineCommand::InstallOrUpdateEi);
-            }
-            need_same_line = true;
-        } else if snap.ei_update_available
-            && let Some(release) = &snap.ei_latest_release
-        {
-            if ui.button(format!("Update to {}", release.tag_name)) {
-                send_command(EngineCommand::InstallOrUpdateEi);
-            }
-            need_same_line = true;
-        }
+    ui.indent_by(12.0);
+    let mut mode = cfg.ei_mode;
+    if ui.radio_button(
+        "Managed by MistLog (Recommended)##ei_managed",
+        &mut mode,
+        EiInstallMode::Managed,
+    ) && mode != cfg.ei_mode
+    {
+        let mut next = cfg.clone();
+        next.ei_mode = mode;
+        send_if_changed(cfg, next);
+    }
 
-        if need_same_line {
+    if cfg.ei_mode == EiInstallMode::Managed {
+        ui.indent_by(20.0);
+        if snap.ei_install_in_progress {
+            ui.text_disabled("Installing / updating Elite Insights...");
+        } else {
+            let mut need_same_line = false;
+            if !snap.ei_managed_installed {
+                if ui.button("Install Elite Insights##opts_ei_install") {
+                    send_command(EngineCommand::InstallOrUpdateEi);
+                }
+                need_same_line = true;
+            } else if snap.ei_update_available
+                && let Some(release) = &snap.ei_latest_release
+            {
+                if ui.button(format!("Update to {}##opts_ei_update", release.tag_name)) {
+                    send_command(EngineCommand::InstallOrUpdateEi);
+                }
+                need_same_line = true;
+            }
+            if need_same_line {
+                ui.same_line_with_spacing(0.0, 6.0);
+            }
+            if ui.button("Check for Updates##opts_ei_check") {
+                send_command(EngineCommand::CheckEiUpdates);
+            }
             ui.same_line_with_spacing(0.0, 6.0);
+            if snap.ei_verifying {
+                disabled_button_with_tooltip(ui, "Verifying...", "Probing Elite Insights");
+            } else if ui.button("Verify##opts_ei_verify") {
+                send_command(EngineCommand::VerifyEi);
+            }
         }
-        if ui.button("Check for Updates") {
-            send_command(EngineCommand::CheckEiUpdates);
+        if let Some(msg) = &snap.ei_action_message {
+            render_action_message(ui, msg);
+        }
+        ui.unindent_by(20.0);
+    }
+
+    let mut mode = cfg.ei_mode;
+    if ui.radio_button(
+        "Manual (Custom GW2EICLI.exe)##ei_manual",
+        &mut mode,
+        EiInstallMode::Manual,
+    ) && mode != cfg.ei_mode
+    {
+        let mut next = cfg.clone();
+        next.ei_mode = mode;
+        send_if_changed(cfg, next);
+    }
+
+    if cfg.ei_mode == EiInstallMode::Manual {
+        ui.indent_by(20.0);
+        ui.text_colored(COLOR_TEXT_MUTED, "Executable");
+        ui.same_line_with_spacing(0.0, 8.0);
+        let input_w = (ui.content_region_avail()[0] - 240.0).clamp(150.0, 340.0);
+        let _w = ui.push_item_width(input_w);
+        let _ = ui
+            .input_text("##custom_ei_path", &mut state.custom_ei_path)
+            .hint("C:\\path\\to\\GuildWars2EliteInsights-CLI.exe")
+            .build();
+        let committed = ui.is_item_deactivated_after_edit();
+        ui.same_line_with_spacing(0.0, 6.0);
+        let clear_clicked = if state.custom_ei_path.trim().is_empty() {
+            disabled_button_with_tooltip(ui, "Clear", "No path configured");
+            false
+        } else {
+            ui.button("Clear##clear_ei_path")
+        };
+        ui.same_line_with_spacing(0.0, 6.0);
+        if snap.ei_verifying {
+            disabled_button_with_tooltip(ui, "Verifying...", "Probing Elite Insights");
+        } else if ui.button("Verify##opts_ei_manual_verify") {
+            send_command(EngineCommand::VerifyEi);
         }
         ui.same_line_with_spacing(0.0, 6.0);
-        if ui.button("Verify") {
-            send_command(EngineCommand::ProbeEiHealth);
-        }
-        if ui.is_item_hovered() {
-            ui.tooltip_text("Re-test Elite Insights and .NET 10 runtime");
-        }
-    }
-
-    if let Some(msg) = &snap.ei_action_message {
-        ui.text_wrapped(msg);
-    }
-
-    if let Some(EiRuntimeStatus::DotNetMissing { install_hint, .. }) = &snap.ei_status {
-        ui.text_wrapped(install_hint);
-        if ui.button("Open .NET Download") {
-            match open_in_shell(DOTNET_DOWNLOAD_URL) {
+        if ui.button("Open Releases##opts_ei_releases") {
+            match open_in_shell(EI_RELEASES_URL) {
                 Ok(()) => state.shell_error = None,
                 Err(err) => state.shell_error = Some(err.to_string()),
             }
         }
-        ui.same_line_with_spacing(0.0, 6.0);
-        if ui.button("Copy Link") {
-            ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
-            state.copied_until = Some(Instant::now() + Duration::from_secs(2));
+        if clear_clicked {
+            state.custom_ei_path.clear();
+            let mut next = cfg.clone();
+            next.custom_ei_path = None;
+            send_if_changed(cfg, next);
+        } else if committed {
+            let mut next = cfg.clone();
+            next.custom_ei_path = opt_path(&state.custom_ei_path);
+            send_if_changed(cfg, next);
         }
-        if state
-            .copied_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            ui.same_line_with_spacing(0.0, 6.0);
-            ui.text_colored(COLOR_KILL, "Copied!");
+
+        if let Some(msg) = &snap.ei_action_message {
+            render_action_message(ui, msg);
         }
-        if let Some(err) = &state.shell_error {
-            ui.text_colored(COLOR_WIPE, err);
-        }
+        ui.unindent_by(20.0);
     }
+
+    match &snap.ei_status {
+        Some(EiRuntimeStatus::DotNetMissing { details, .. })
+            if ui.collapsing_header("Details##dotnet_details", TreeNodeFlags::empty()) =>
+        {
+            ui.text_wrapped(details);
+        }
+        Some(EiRuntimeStatus::LaunchFailed { details })
+            if ui.collapsing_header("Details##launch_details", TreeNodeFlags::empty()) =>
+        {
+            ui.text_wrapped(details);
+        }
+        _ => {}
+    }
+    ui.unindent_by(12.0);
 }
 
 fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsInputState) {
@@ -414,15 +754,18 @@ fn render_auto_parse_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsIn
         "Maximum unparsed logs processed in the background per scan. Set to 0 for no limit.",
     );
 
-    let filters_active = next.auto_parse_new_logs || next.auto_parse_backlog;
+    let filters_active = next.auto_parse_new_logs
+        || next.auto_parse_backlog
+        || next.auto_upload_dps_report
+        || next.auto_upload_wingman;
     ui.indent_by(20.0);
     if filters_active {
         ui.text_colored(
             COLOR_TEXT_MUTED,
-            "Auto-parse filters (new pulls & idle backlog):",
+            "Encounter & size filters (auto-parse & auto-upload):",
         );
     } else {
-        ui.text_disabled("Auto-parse filters (new pulls & idle backlog):");
+        ui.text_disabled("Encounter & size filters (auto-parse & auto-upload):");
     }
 
     let cats = &mut next.auto_parse_categories;
@@ -480,7 +823,7 @@ fn render_display_and_html_section(ui: &Ui<'_>, cfg: &AppConfig) {
         &mut next.show_account_names,
     );
     changed |= ui.checkbox(
-        "Open HTML reports and uploads in browser automatically",
+        "Open generated HTML and uploaded links in browser automatically",
         &mut next.open_after_generate,
     );
     changed |= ui.checkbox(
@@ -499,6 +842,143 @@ fn render_display_and_html_section(ui: &Ui<'_>, cfg: &AppConfig) {
     if changed {
         send_if_changed(cfg, next);
     }
+}
+
+fn render_uploads_section(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
+    section_header(ui, "UPLOADS");
+
+    let cfg = &snap.config;
+    let mut next = cfg.clone();
+    ui.text_colored(
+        COLOR_TEXT_MUTED,
+        "dps.report (uploads raw log directly; works without local Elite Insights)",
+    );
+    ui.indent_by(12.0);
+    let mut changed = ui.checkbox(
+        "Automatically upload new pulls to dps.report",
+        &mut next.auto_upload_dps_report,
+    );
+    help_marker(
+        ui,
+        "Uploads new live pulls only (never historical backlog) using the category and size filters above.",
+    );
+
+    // User Token row
+    ui.text_colored(COLOR_TEXT_MUTED, "User Token");
+    ui.same_line_with_spacing(0.0, 8.0);
+    {
+        let token_w = (ui.content_region_avail()[0] - 200.0).clamp(210.0, 320.0);
+        let _w = ui.push_item_width(token_w);
+        let _ = ui
+            .input_text("##dps_report_token", &mut state.dps_report_user_token)
+            .password(!state.show_dps_token)
+            .hint("Optional - links to dps.report history")
+            .build();
+        if ui.is_item_deactivated_after_edit() {
+            let trimmed = state.dps_report_user_token.trim();
+            next.dps_report_user_token = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            changed = true;
+        }
+    }
+
+    let has_token = !state.dps_report_user_token.trim().is_empty();
+    ui.same_line_with_spacing(0.0, 6.0);
+    let toggle_label = if state.show_dps_token { "Hide" } else { "Show" };
+    if ui.button(toggle_label) {
+        state.show_dps_token = !state.show_dps_token;
+    }
+
+    ui.same_line_with_spacing(0.0, 6.0);
+    if snap.dps_token_generating {
+        disabled_button_with_tooltip(ui, "Generating...", "Requesting token from dps.report");
+    } else if has_token {
+        disabled_button_with_tooltip(
+            ui,
+            "Generate",
+            "Clear current token first to generate a new one",
+        );
+    } else if ui.button("Generate") {
+        send_command(EngineCommand::GenerateDpsReportToken);
+    }
+
+    if has_token {
+        ui.same_line_with_spacing(0.0, 6.0);
+        if ui.button("Copy##copy_dps_token") {
+            ui.set_clipboard_text(state.dps_report_user_token.trim());
+            state.token_copied_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+        ui.same_line_with_spacing(0.0, 6.0);
+        if ui.button("Clear##clear_dps_token") {
+            state.dps_report_user_token.clear();
+            next.dps_report_user_token = None;
+            changed = true;
+        }
+        if state
+            .token_copied_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            ui.same_line_with_spacing(0.0, 6.0);
+            ui.text_colored(COLOR_KILL, "Copied!");
+        }
+    }
+
+    let trimmed_token = state.dps_report_user_token.trim();
+    if has_token
+        && (trimmed_token.chars().any(char::is_whitespace) || trimmed_token.contains("://"))
+    {
+        ui.text_colored(
+            COLOR_WARN,
+            "Token looks unusual (contains spaces or a URL). Paste only the dps.report user token.",
+        );
+    }
+
+    if let Some(status) = &snap.dps_token_status {
+        match status {
+            Ok(msg) => ui.text_colored(COLOR_KILL, msg),
+            Err(err) => ui.text_colored(COLOR_WIPE, err),
+        }
+    }
+
+    changed |= ui.checkbox(
+        "Anonymize player names on dps.report",
+        &mut next.dps_report_anonymous,
+    );
+    changed |= ui.checkbox(
+        "Detailed WvW breakdowns (logs under 50 MB)",
+        &mut next.dps_report_detailed_wvw,
+    );
+    ui.unindent_by(12.0);
+
+    ui.dummy([0.0, 4.0]);
+    changed |= render_wingman_upload_options(ui, snap, &mut next);
+
+    if changed {
+        send_if_changed(cfg, next);
+    }
+}
+
+fn render_wingman_upload_options(ui: &Ui<'_>, snap: &UiSnapshot, next: &mut AppConfig) -> bool {
+    ui.text_colored(
+        COLOR_TEXT_MUTED,
+        "GW2 Wingman (parses & uploads locally via Elite Insights; never anonymized)",
+    );
+    ui.indent_by(12.0);
+    let changed = ui.checkbox(
+        "Automatically upload new Raid, Strike & Fractal pulls to GW2 Wingman",
+        &mut next.auto_upload_wingman,
+    );
+    help_marker(
+        ui,
+        "Uploads new live Raids, Strikes, and Fractals (kills & wipes) directly via local Elite Insights using the category and size filters above. Player names are never anonymized on Wingman.",
+    );
+    if next.auto_upload_wingman && !matches!(snap.ei_status, Some(EiRuntimeStatus::Ready { .. })) {
+        ui.text_colored(
+            COLOR_WARN,
+            "Requires Elite Insights (install or verify above).",
+        );
+    }
+    ui.unindent_by(12.0);
+    changed
 }
 
 fn render_storage_and_cache_section(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputState) {
@@ -642,17 +1122,6 @@ fn render_advanced_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsInpu
             &mut state.custom_logs_dir,
             cfg,
             |next, val| next.custom_logs_dir = val,
-        );
-
-        render_path_row(
-            ui,
-            "Custom Parser (.exe)",
-            "##custom_ei_path",
-            "Leave blank to let MistLog manage Elite Insights",
-            "Clear##clear_ei_path",
-            &mut state.custom_ei_path,
-            cfg,
-            |next, val| next.custom_ei_path = val,
         );
 
         ui.table_next_row();

@@ -8,6 +8,8 @@ pub const EI_REPO: &str = "baaron4/GW2-Elite-Insights-Parser";
 pub const EI_ASSET_NAME: &str = "GW2EICLI.zip";
 pub const EI_WINDOWS_EXE: &str = "GuildWars2EliteInsights-CLI.exe";
 pub const EI_VERSION_FILE: &str = "version.txt";
+pub const EI_RELEASES_URL: &str =
+    "https://github.com/baaron4/GW2-Elite-Insights-Parser/releases/latest";
 pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const USER_AGENT: &str = concat!(
     "MistLog/",
@@ -16,9 +18,18 @@ pub const USER_AGENT: &str = concat!(
 );
 pub const DEFAULT_EI_MEMORY_LIMIT_MB: u64 = 2048;
 pub const DOTNET_DOWNLOAD_URL: &str = "https://dotnet.microsoft.com/download/dotnet/10.0";
+pub const DOTNET_CHANNEL_VERSION: &str = "10.0";
+pub const DOTNET_RELEASES_URL: &str =
+    "https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json";
+pub const DOTNET_WIN_X64_RID: &str = "win-x64";
+pub const DOTNET_WIN_X64_ZIP_NAME: &str = "dotnet-runtime-win-x64.zip";
+pub const DOTNET_WINDOWS_EXE: &str = "dotnet.exe";
+pub const DOTNET_VERSION_FILE: &str = "version.txt";
 
-pub const DPS_REPORT_URL: &str = "https://dps.report/uploadContent?json=1";
-pub const DPS_REPORT_FALLBACK_URL: &str = "https://b.dps.report/uploadContent?json=1";
+pub const DPS_REPORT_BASE_URL: &str = "https://dps.report";
+pub const DPS_REPORT_FALLBACK_BASE_URL: &str = "https://b.dps.report";
+pub const DPS_REPORT_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+pub const DPS_REPORT_DETAILED_WVW_MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const WINGMAN_BASE_URL: &str = "https://gw2wingman.nevermindcreations.de";
 
 // Core Guild Wars 2 boon buff IDs

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use mistlog_core::constants::EI_VERSION_FILE;
 use mistlog_core::{
-    AppConfig, BatchItemOutput, EiManager, EiRunner, EiRuntimeStatus, LogParser, MistLogError,
+    AppConfig, BatchItemOutput, EiInstallMode, EiManager, EiRunner, EiRuntimeStatus, LogParser,
+    MistLogError, WingmanEiOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,8 +41,17 @@ enum FakeMode {
         sleep_secs: u64,
     },
     LocalHtmlSuccess,
+    WingmanUpload {
+        tentative: bool,
+        failed: bool,
+        refused: bool,
+        status: String,
+    },
     BatchStream {
         hang_after_first: bool,
+    },
+    CheckDotNetEnv {
+        expect_set: bool,
     },
 }
 
@@ -263,10 +273,172 @@ fn run_fake_cli(mode: FakeMode) -> ExitCode {
             ExitCode::SUCCESS
         }
         FakeMode::LocalHtmlSuccess => fake_local_html(&args),
+        FakeMode::WingmanUpload {
+            tentative,
+            failed,
+            refused,
+            status,
+        } => fake_wingman_upload(&args, tentative, failed, refused, &status),
         FakeMode::BatchStream { hang_after_first } => fake_batch_stream(&args, hang_after_first),
+        FakeMode::CheckDotNetEnv { expect_set } => {
+            let root = std::env::var("DOTNET_ROOT").ok();
+            let lookup = std::env::var("DOTNET_MULTILEVEL_LOOKUP").ok();
+            if expect_set {
+                if root.as_deref().is_none_or(str::is_empty) || lookup.as_deref() != Some("0") {
+                    eprintln!("missing expected DOTNET_ROOT={root:?} lookup={lookup:?}");
+                    return ExitCode::from(21);
+                }
+            } else if root.is_some() || lookup.is_some() {
+                eprintln!("unexpected DOTNET_ROOT={root:?} lookup={lookup:?}");
+                return ExitCode::from(22);
+            }
+            fake_fast_json(&args)
+        }
     }
 }
 
+fn fake_wingman_upload(
+    args: &[String],
+    tentative: bool,
+    failed: bool,
+    refused: bool,
+    status: &str,
+) -> ExitCode {
+    let (conf, _out_root) = match read_out_dir_from_args(args) {
+        Ok(val) => val,
+        Err(code) => return code,
+    };
+    if conf_value(&conf, "UploadToWingman").as_deref() != Some("true")
+        || conf_value(&conf, "UploadToDPSReports").as_deref() != Some("false")
+        || conf_value(&conf, "SaveOutHTML").as_deref() != Some("false")
+        || conf_value(&conf, "SaveOutJSON").as_deref() != Some("false")
+        || conf_value(&conf, "ParseCombatReplay").as_deref() != Some("true")
+        || conf_value(&conf, "ComputeDamageModifiers").as_deref() != Some("true")
+        || conf_value(&conf, "Anonymous").as_deref() != Some("false")
+    {
+        eprintln!("unexpected wingman.conf flags");
+        return ExitCode::from(14);
+    }
+    let payload = json!({
+        "fileName": "sample.zevtc",
+        "parsed": true,
+        "reason": "NotApplicable",
+        "status": status,
+        "generatedFiles": [],
+        "wingmanUploadTentative": tentative,
+        "wingmanUploadFailed": failed,
+        "wingmanUploadRefused": refused,
+        "elapsed": 120,
+    });
+    println!("Processed - {payload}");
+    if let Err(err) = std::io::stdout().flush() {
+        eprintln!("stdout flush failed: {err}");
+        return ExitCode::from(5);
+    }
+    ExitCode::SUCCESS
+}
+
+async fn test_wingman_upload_outcomes() -> TestResult {
+    let dir = tempdir()?;
+    let log_path = dir.path().join("sample.zevtc");
+    fs::write(&log_path, b"EVTC")?;
+    let work_root = dir.path().join("work");
+
+    let cases = [
+        (
+            "wm-ok.exe",
+            true,
+            false,
+            false,
+            "OK",
+            WingmanEiOutcome::Uploaded,
+        ),
+        (
+            "wm-refused.exe",
+            true,
+            false,
+            true,
+            "Refused",
+            WingmanEiOutcome::Refused,
+        ),
+        (
+            "wm-failed.exe",
+            true,
+            true,
+            false,
+            "Server 500",
+            WingmanEiOutcome::Failed("Server 500".to_owned()),
+        ),
+    ];
+
+    for (exe_name, tentative, failed, refused, status, expected) in cases {
+        let bin = stage_fake_cli(
+            dir.path(),
+            exe_name,
+            &FakeMode::WingmanUpload {
+                tentative,
+                failed,
+                refused,
+                status: status.to_owned(),
+            },
+        )?;
+        let runner = EiRunner::new(bin, work_root.clone(), 512)
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        let outcome = runner
+            .upload_to_wingman(&log_path, CancellationToken::new())
+            .await?;
+        ensure_eq(&outcome, &expected, exe_name)?;
+    }
+
+    let no_attempt_bin = stage_fake_cli(
+        dir.path(),
+        "wm-untentative.exe",
+        &FakeMode::WingmanUpload {
+            tentative: false,
+            failed: false,
+            refused: false,
+            status: "OK".to_owned(),
+        },
+    )?;
+    let no_attempt_runner = EiRunner::new(no_attempt_bin, work_root.clone(), 512)
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+    let untentative = no_attempt_runner
+        .upload_to_wingman(&log_path, CancellationToken::new())
+        .await?;
+    ensure(
+        matches!(untentative, WingmanEiOutcome::Failed(_)),
+        "untentative Wingman run must not report Uploaded",
+    )?;
+
+    let unparsed_bin = stage_fake_cli(
+        dir.path(),
+        "wm-unparsed.exe",
+        &FakeMode::ProcessedLine {
+            file_name: "sample.zevtc".to_owned(),
+            parsed: false,
+            reason: "TooShort".to_owned(),
+            status: "Fight too short".to_owned(),
+            elapsed: 4,
+        },
+    )?;
+    let unparsed_runner = EiRunner::new(unparsed_bin, work_root.clone(), 512)
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+    let err = unparsed_runner
+        .upload_to_wingman(&log_path, CancellationToken::new())
+        .await;
+    ensure(
+        matches!(err, Err(MistLogError::EiProcessFailed { ref reason, .. }) if reason == "TooShort"),
+        "parsed=false must surface EiProcessFailed",
+    )?;
+
+    ensure(
+        !work_root.exists() || fs::read_dir(&work_root)?.next().is_none(),
+        "wingman temp work dir should be cleaned up",
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 async fn test_probe_health() -> TestResult {
     let dir = tempdir()?;
     let ei_dir = dir.path().join("ei");
@@ -274,7 +446,7 @@ async fn test_probe_health() -> TestResult {
     let mgr = EiManager::new(ei_dir.clone())?;
 
     ensure_eq(
-        &mgr.probe_health(&AppConfig::default()).await,
+        &mgr.probe_health(&AppConfig::default(), None).await,
         &EiRuntimeStatus::NotInstalled,
         "not installed",
     )?;
@@ -290,23 +462,25 @@ async fn test_probe_health() -> TestResult {
         },
     )?;
     let v_cfg = AppConfig {
+        ei_mode: EiInstallMode::Manual,
         custom_ei_path: Some(v_bin.clone()),
         ..AppConfig::default()
     };
     ensure_eq(
-        &mgr.probe_health(&v_cfg).await,
+        &mgr.probe_health(&v_cfg, None).await,
         &EiRuntimeStatus::Ready {
             executable: v_bin,
             version: Some("v3.35.0.0".to_owned()),
+            source: EiInstallMode::Manual,
         },
         "ready stdout version",
     )?;
 
-    // Ready via version.txt fallback when stdout has no `v*` line.
+    // Ready via managed version.txt fallback when stdout has no `v*` line.
     fs::write(ei_dir.join(EI_VERSION_FILE), "v3.34.1.0\n")?;
-    let ok_bin = stage_fake_cli(
-        dir.path(),
-        "ok-ei.exe",
+    let managed_bin = stage_fake_cli(
+        &ei_dir,
+        mistlog_core::constants::EI_WINDOWS_EXE,
         &FakeMode::Version {
             stdout: "GW2EICLI ready\n".to_owned(),
             stderr: String::new(),
@@ -314,14 +488,15 @@ async fn test_probe_health() -> TestResult {
         },
     )?;
     let ok_cfg = AppConfig {
-        custom_ei_path: Some(ok_bin.clone()),
+        ei_mode: EiInstallMode::Managed,
         ..AppConfig::default()
     };
     ensure_eq(
-        &mgr.probe_health(&ok_cfg).await,
+        &mgr.probe_health(&ok_cfg, None).await,
         &EiRuntimeStatus::Ready {
-            executable: ok_bin,
+            executable: managed_bin,
             version: Some("v3.34.1.0".to_owned()),
+            source: EiInstallMode::Managed,
         },
         "ready version.txt fallback",
     )?;
@@ -337,10 +512,11 @@ async fn test_probe_health() -> TestResult {
         },
     )?;
     let dotnet_cfg = AppConfig {
+        ei_mode: EiInstallMode::Manual,
         custom_ei_path: Some(dotnet_bin),
         ..AppConfig::default()
     };
-    let dotnet_status = mgr.probe_health(&dotnet_cfg).await;
+    let dotnet_status = mgr.probe_health(&dotnet_cfg, None).await;
     ensure(
         matches!(
             dotnet_status,
@@ -360,10 +536,11 @@ async fn test_probe_health() -> TestResult {
         },
     )?;
     let crash_cfg = AppConfig {
+        ei_mode: EiInstallMode::Manual,
         custom_ei_path: Some(crash_bin),
         ..AppConfig::default()
     };
-    let crash_status = mgr.probe_health(&crash_cfg).await;
+    let crash_status = mgr.probe_health(&crash_cfg, None).await;
     ensure(
         matches!(
             crash_status,
@@ -728,8 +905,46 @@ async fn test_runner_batch_respects_cancellation_mid_stream() -> TestResult {
     Ok(())
 }
 
+async fn test_runner_forwards_dotnet_root_env_only_when_set() -> TestResult {
+    let dir = tempdir()?;
+    let log_file = dir.path().join("sample.zevtc");
+    fs::write(&log_file, b"EVTC")?;
+    let work_dir = dir.path().join("work");
+    let fake_root = dir.path().join("dotnet");
+
+    let set_cli = stage_fake_cli(
+        dir.path(),
+        "env-set.exe",
+        &FakeMode::CheckDotNetEnv { expect_set: true },
+    )?;
+    let set_runner =
+        EiRunner::new(set_cli, work_dir.clone(), 512).with_dotnet_root(Some(fake_root));
+    let raw = set_runner
+        .parse_to_raw_json(&log_file, CancellationToken::new())
+        .await?;
+    drop(raw);
+
+    // Clear ambient DOTNET_ROOT only if absent; if present on host, skip negative assertion.
+    if std::env::var_os("DOTNET_ROOT").is_none()
+        && std::env::var_os("DOTNET_MULTILEVEL_LOOKUP").is_none()
+    {
+        let unset_cli = stage_fake_cli(
+            dir.path(),
+            "env-unset.exe",
+            &FakeMode::CheckDotNetEnv { expect_set: false },
+        )?;
+        let unset_runner = EiRunner::new(unset_cli, work_dir, 512);
+        let raw2 = unset_runner
+            .parse_to_raw_json(&log_file, CancellationToken::new())
+            .await?;
+        drop(raw2);
+    }
+
+    Ok(())
+}
+
 async fn run_all_tests() -> bool {
-    let cases: [(&str, TestResult); 8] = [
+    let cases: [(&str, TestResult); 10] = [
         (
             "probe_health_covers_not_installed_ready_dotnet_missing_and_launch_failed",
             test_probe_health().await,
@@ -761,6 +976,14 @@ async fn run_all_tests() -> bool {
         (
             "runner_batch_respects_cancellation_mid_stream_and_cleans_work_dir",
             test_runner_batch_respects_cancellation_mid_stream().await,
+        ),
+        (
+            "wingman_upload_reports_uploaded_refused_and_failed_and_cleans_up",
+            test_wingman_upload_outcomes().await,
+        ),
+        (
+            "runner_forwards_dotnet_root_env_only_when_set",
+            test_runner_forwards_dotnet_root_env_only_when_set().await,
         ),
     ];
 

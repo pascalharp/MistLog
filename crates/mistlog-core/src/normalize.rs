@@ -286,6 +286,27 @@ fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> Enco
         (phase_name, hp)
     };
 
+    let recorded_by = log.recorded_by.clone().unwrap_or_default();
+    let recorded_account = log
+        .recorded_account_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if recorded_by.is_empty() {
+                return None;
+            }
+            log.players
+                .iter()
+                .find(|p| p.name.as_deref() == Some(recorded_by.as_str()))
+                .and_then(|p| p.account.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
     EncounterMeta {
         name,
         trigger_id: log.trigger_id,
@@ -300,7 +321,8 @@ fn build_encounter_meta(log: &JsonLog, primary_target: Option<&JsonNpc>) -> Enco
         time_start_std: log.time_start_std.clone().unwrap_or_default(),
         arc_version: log.arc_version.clone().unwrap_or_default(),
         ei_version: log.elite_insights_version.clone().unwrap_or_default(),
-        recorded_by: log.recorded_by.clone().unwrap_or_default(),
+        recorded_by,
+        recorded_account,
     }
 }
 
