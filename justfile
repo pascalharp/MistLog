@@ -1,7 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 set dotenv-load := true
-set positional-arguments := true
 
 cargo := if os_family() == "windows" { "cargo" } else { "cargo xwin" }
 locked := if env("CI", "") != "" { "--locked" } else { "" }
@@ -17,11 +16,11 @@ fmt:
 
 # Check formatting without modifying files
 fmt-check:
-  cargo fmt --all -- --check
+  cargo fmt --all --check
 
 # Run strict Clippy lints across the workspace
 lint:
-  {{cargo}} clippy --workspace --all-targets {{locked}} -- -D warnings
+  {{cargo}} clippy --workspace --all-targets {{locked}} '--' -D warnings
 
 # Run unit, integration, and doc tests natively on Windows
 [windows]
@@ -51,10 +50,11 @@ build:
 # Run mistlog-cli natively on Windows
 [windows]
 cli *ARGS:
-  cargo run {{locked}} -p mistlog-cli -- {{ARGS}}
+  cargo run {{locked}} -p mistlog-cli '--' {{ARGS}}
 
 # Run mistlog-cli via Wine on Unix
 [unix]
+[positional-arguments]
 cli *ARGS:
   #!/usr/bin/env bash
   set -euo pipefail
