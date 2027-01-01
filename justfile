@@ -128,8 +128,11 @@ reload: build
 dist: build
   $ErrorActionPreference = 'Stop'; \
   New-Item -ItemType Directory -Path 'dist' -Force | Out-Null; \
-  Copy-Item -LiteralPath '{{release_dll}}' -Destination 'dist/mistlog.dll' -Force; \
-  $hash = (Get-FileHash -LiteralPath 'dist/mistlog.dll' -Algorithm SHA256).Hash.ToLowerInvariant(); \
+  $dll = Join-Path (Get-Location) 'dist\mistlog.dll'; \
+  Copy-Item -LiteralPath '{{release_dll}}' -Destination $dll -Force; \
+  $sha = [System.Security.Cryptography.SHA256]::Create(); \
+  $bytes = [System.IO.File]::ReadAllBytes($dll); \
+  try { $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }; \
   $out = Join-Path (Get-Location) 'dist\mistlog.dll.sha256'; \
   [System.IO.File]::WriteAllText($out, "$hash  mistlog.dll`n"); \
   Write-Output 'Staged dist/mistlog.dll and dist/mistlog.dll.sha256'
