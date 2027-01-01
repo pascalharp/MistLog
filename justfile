@@ -66,7 +66,7 @@ cli *ARGS:
   export WINEPREFIX="${MISTLOG_WINEPREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/mistlog-wine}"
   mkdir -p "${WINEPREFIX}"
   export WINEDEBUG="${WINEDEBUG:--all}"
-  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mshtml=}"
   cargo xwin run {{locked}} --config "target.x86_64-pc-windows-msvc.runner=['${wine_bin}']" -p mistlog-cli -- "$@"
 
 # Build release mistlog.dll and copy it to GW2_ADDONS_DIR (Windows)

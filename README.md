@@ -11,7 +11,7 @@ MistLog is an addon for [Raidcore Nexus](https://raidcore.gg/Nexus). It reads yo
 - **Ready when you are:** Reads your newest PvE ArcDPS log in the background as soon as a pull ends. Click the MistLog icon in the Nexus bar (or press your keybind) to open it. No popups, no focus stealing.
 - **Squad summary:** Sortable table with elite spec icons, DPS bars, breakbar damage (CC), core boons (Quickness, Alacrity, Might, Fury, and more), downs, and deaths, filterable by boss phase.
 - **Mechanics & death recap:** See who took boss mechanics and inspect the last hits that downed or killed a player.
-- **One-click sharing:** Upload a pull to `dps.report`, queue it on GW2 Wingman, or open the full Elite Insights HTML report in your browser whenever you want.
+- **One-click sharing:** Upload a pull to `dps.report` or GW2 Wingman, or open the full Elite Insights HTML report in your browser whenever you want.
 
 ## Requirements
 
