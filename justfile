@@ -72,10 +72,11 @@ cli *ARGS:
 # Build release mistlog.dll and copy it to GW2_ADDONS_DIR (Windows)
 [windows]
 deploy: build
-  if ([string]::IsNullOrWhiteSpace($env:GW2_ADDONS_DIR)) { Write-Error "GW2_ADDONS_DIR is not set (export it or define it in .env; see .env.example)"; exit 1 }
-  if (-not (Test-Path -LiteralPath $env:GW2_ADDONS_DIR -PathType Container)) { Write-Error "GW2_ADDONS_DIR does not exist: $($env:GW2_ADDONS_DIR)"; exit 1 }
-  $dest = Join-Path $env:GW2_ADDONS_DIR "mistlog.dll"
-  Copy-Item -LiteralPath "{{release_dll}}" -Destination $dest -Force
+  $ErrorActionPreference = 'Stop'; \
+  if ([string]::IsNullOrWhiteSpace($env:GW2_ADDONS_DIR)) { Write-Error 'GW2_ADDONS_DIR is not set (export it or define it in .env; see .env.example)'; exit 1 }; \
+  if (-not (Test-Path -LiteralPath $env:GW2_ADDONS_DIR -PathType Container)) { Write-Error "GW2_ADDONS_DIR does not exist: $($env:GW2_ADDONS_DIR)"; exit 1 }; \
+  $dest = Join-Path $env:GW2_ADDONS_DIR 'mistlog.dll'; \
+  Copy-Item -LiteralPath '{{release_dll}}' -Destination $dest -Force; \
   Write-Output "Deployed $dest"
 
 # Build release mistlog.dll and copy it to GW2_ADDONS_DIR (Unix)
@@ -98,10 +99,11 @@ deploy: build
 # Build release mistlog.dll and stage mistlog.dll.update for Nexus hot-reload (Windows)
 [windows]
 reload: build
-  if ([string]::IsNullOrWhiteSpace($env:GW2_ADDONS_DIR)) { Write-Error "GW2_ADDONS_DIR is not set (export it or define it in .env; see .env.example)"; exit 1 }
-  if (-not (Test-Path -LiteralPath $env:GW2_ADDONS_DIR -PathType Container)) { Write-Error "GW2_ADDONS_DIR does not exist: $($env:GW2_ADDONS_DIR)"; exit 1 }
-  $dest = Join-Path $env:GW2_ADDONS_DIR "mistlog.dll.update"
-  Copy-Item -LiteralPath "{{release_dll}}" -Destination $dest -Force
+  $ErrorActionPreference = 'Stop'; \
+  if ([string]::IsNullOrWhiteSpace($env:GW2_ADDONS_DIR)) { Write-Error 'GW2_ADDONS_DIR is not set (export it or define it in .env; see .env.example)'; exit 1 }; \
+  if (-not (Test-Path -LiteralPath $env:GW2_ADDONS_DIR -PathType Container)) { Write-Error "GW2_ADDONS_DIR does not exist: $($env:GW2_ADDONS_DIR)"; exit 1 }; \
+  $dest = Join-Path $env:GW2_ADDONS_DIR 'mistlog.dll.update'; \
+  Copy-Item -LiteralPath '{{release_dll}}' -Destination $dest -Force; \
   Write-Output "Staged hot-reload $dest"
 
 # Build release mistlog.dll and stage mistlog.dll.update for Nexus hot-reload (Unix)
@@ -124,12 +126,13 @@ reload: build
 # Stage release mistlog.dll and SHA-256 checksum into dist/ (Windows)
 [windows]
 dist: build
-  New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-  Copy-Item -LiteralPath "{{release_dll}}" -Destination "dist/mistlog.dll" -Force
-  $hash = (Get-FileHash -LiteralPath "dist/mistlog.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
-  Set-Content -LiteralPath "dist/mistlog.dll.sha256" -Value "$hash  mistlog.dll" -NoNewline -Encoding Ascii
-  Add-Content -LiteralPath "dist/mistlog.dll.sha256" -Value "" -Encoding Ascii
-  Write-Output "Staged dist/mistlog.dll and dist/mistlog.dll.sha256"
+  $ErrorActionPreference = 'Stop'; \
+  New-Item -ItemType Directory -Path 'dist' -Force | Out-Null; \
+  Copy-Item -LiteralPath '{{release_dll}}' -Destination 'dist/mistlog.dll' -Force; \
+  $hash = (Get-FileHash -LiteralPath 'dist/mistlog.dll' -Algorithm SHA256).Hash.ToLowerInvariant(); \
+  $out = Join-Path (Get-Location) 'dist\mistlog.dll.sha256'; \
+  [System.IO.File]::WriteAllText($out, "$hash  mistlog.dll`n"); \
+  Write-Output 'Staged dist/mistlog.dll and dist/mistlog.dll.sha256'
 
 # Stage release mistlog.dll and SHA-256 checksum into dist/ (Unix)
 [unix]

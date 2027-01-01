@@ -4,7 +4,7 @@ Check your Guild Wars 2 combat logs right inside the game without alt-tabbing to
 
 MistLog is an addon for [Raidcore Nexus](https://raidcore.gg/Nexus). It reads your ArcDPS logs locally with Elite Insights, so the DPS, boon, mechanics, and death numbers match what you see on `dps.report` and GW2 Wingman.
 
-> **Note:** MistLog is currently under active development toward v1.0.
+> **Note:** `v0.1.0` is the initial public release. Active development continues toward `v1.0` (including expanded search and filter options in `v0.2.0`).
 
 ## What it does
 
@@ -21,10 +21,16 @@ MistLog is an addon for [Raidcore Nexus](https://raidcore.gg/Nexus). It reads yo
 
 ## Installation
 
-Once v1.0 is released:
+1. Download `mistlog.dll` from [Releases](https://github.com/pascalharp/MistLog/releases) and place it in `<Guild Wars 2>/addons/`.
+2. Launch Guild Wars 2 (or reload via Raidcore Nexus). Future updates are checked automatically from GitHub Releases by Nexus.
+3. *(Optional)* Verify the download against `mistlog.dll.sha256` from the same release (`Get-FileHash mistlog.dll -Algorithm SHA256` on Windows, or `sha256sum -c mistlog.dll.sha256` on Linux).
 
-1. Install **MistLog** directly from the Raidcore Nexus Library, **or**
-2. Download `mistlog.dll` from [Releases](https://github.com/pascalharp/MistLog/releases) and place it in `<Guild Wars 2>/addons/`.
+## Quick Start & Troubleshooting
+
+- **Opening MistLog:** Click the MistLog icon in the Nexus bar or press `ALT+SHIFT+L` (rebindable under Nexus Keybinds as `Toggle MistLog`). Press `Esc` to close open windows. Open Settings from the gear icon inside MistLog or from the Nexus Options panel.
+- **First-run setup:** On first launch, MistLog guides you through optional one-click addon-scoped installs for `.NET 10` (~28 MB) and Elite Insights (`GW2EICLI`). You can switch either component between **Managed by MistLog** and **Manual** (system or custom folder/executable) anytime in Settings. `dps.report` uploads work even without local Elite Insights.
+- **ArcDPS log detection:** MistLog checks `arcdps.ini` first, then falls back to `Documents/Guild Wars 2/addons/arcdps/arcdps.cbtlogs`. You can override the folder under **Settings -> Advanced (Log Folder, Memory & Cache Limits)**.
+- **Local data & clean reset:** MistLog stores its config, SQLite database, HTML cache, and optional managed runtimes inside `<Guild Wars 2>/addons/mistlog/`. Deleting that folder resets MistLog to a clean first-run state without touching your combat logs.
 
 ---
 
