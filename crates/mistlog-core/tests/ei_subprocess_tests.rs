@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use mistlog_core::constants::EI_VERSION_FILE;
+use mistlog_core::constants::{DOTNET_WINDOWS_EXE, EI_VERSION_FILE};
 use mistlog_core::{
-    AppConfig, BatchItemOutput, EiInstallMode, EiManager, EiRunner, EiRuntimeStatus, LogParser,
+    AppConfig, BatchItemOutput, DotNetActiveSource, DotNetInstallMode, DotNetManager,
+    DotNetRuntimeStatus, EiInstallMode, EiManager, EiRunner, EiRuntimeStatus, LogParser,
     MistLogError, WingmanEiOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -282,14 +283,22 @@ fn run_fake_cli(mode: FakeMode) -> ExitCode {
         FakeMode::BatchStream { hang_after_first } => fake_batch_stream(&args, hang_after_first),
         FakeMode::CheckDotNetEnv { expect_set } => {
             let root = std::env::var("DOTNET_ROOT").ok();
+            let root_x64 = std::env::var("DOTNET_ROOT_X64").ok();
             let lookup = std::env::var("DOTNET_MULTILEVEL_LOOKUP").ok();
             if expect_set {
-                if root.as_deref().is_none_or(str::is_empty) || lookup.as_deref() != Some("0") {
-                    eprintln!("missing expected DOTNET_ROOT={root:?} lookup={lookup:?}");
+                if root.as_deref().is_none_or(str::is_empty)
+                    || root_x64.as_deref() != root.as_deref()
+                    || lookup.as_deref() != Some("0")
+                {
+                    eprintln!(
+                        "missing expected DOTNET_ROOT={root:?} DOTNET_ROOT_X64={root_x64:?} lookup={lookup:?}"
+                    );
                     return ExitCode::from(21);
                 }
-            } else if root.is_some() || lookup.is_some() {
-                eprintln!("unexpected DOTNET_ROOT={root:?} lookup={lookup:?}");
+            } else if root.is_some() || root_x64.is_some() || lookup.is_some() {
+                eprintln!(
+                    "unexpected DOTNET_ROOT={root:?} DOTNET_ROOT_X64={root_x64:?} lookup={lookup:?}"
+                );
                 return ExitCode::from(22);
             }
             fake_fast_json(&args)
@@ -926,6 +935,7 @@ async fn test_runner_forwards_dotnet_root_env_only_when_set() -> TestResult {
 
     // Clear ambient DOTNET_ROOT only if absent; if present on host, skip negative assertion.
     if std::env::var_os("DOTNET_ROOT").is_none()
+        && std::env::var_os("DOTNET_ROOT_X64").is_none()
         && std::env::var_os("DOTNET_MULTILEVEL_LOOKUP").is_none()
     {
         let unset_cli = stage_fake_cli(
@@ -943,8 +953,115 @@ async fn test_runner_forwards_dotnet_root_env_only_when_set() -> TestResult {
     Ok(())
 }
 
+fn stage_fake_dotnet(
+    parent: &Path,
+    name: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_code: u8,
+) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let dir = parent.join(name);
+    fs::create_dir_all(&dir)?;
+    let _ = stage_fake_cli(
+        &dir,
+        DOTNET_WINDOWS_EXE,
+        &FakeMode::Version {
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            exit_code,
+        },
+    )?;
+    Ok(dir)
+}
+
+async fn test_dotnet_probe_runtime_managed_and_custom_modes() -> TestResult {
+    let dir = tempdir()?;
+    let managed_dir = stage_fake_dotnet(
+        dir.path(),
+        "dotnet",
+        "Microsoft.NETCore.App 10.0.16 [C:\\dotnet\\shared\\Microsoft.NETCore.App]\n",
+        "",
+        0,
+    )?;
+
+    let mgr = DotNetManager::new(managed_dir.clone())?;
+    let managed_cfg = AppConfig {
+        dotnet_mode: DotNetInstallMode::Managed,
+        ..AppConfig::default()
+    };
+    ensure_eq(
+        &mgr.probe_runtime(&managed_cfg).await,
+        &DotNetRuntimeStatus::Ready {
+            source: DotNetActiveSource::Managed,
+            version: Some("10.0.16".to_owned()),
+            dotnet_root: Some(managed_dir),
+        },
+        "managed ready probe",
+    )?;
+
+    let old_dir = stage_fake_dotnet(
+        dir.path(),
+        "dotnet-old",
+        "Microsoft.NETCore.App 8.0.14 [C:\\old\\shared\\Microsoft.NETCore.App]\n",
+        "",
+        0,
+    )?;
+    let old_mgr = DotNetManager::new(old_dir)?;
+    ensure(
+        matches!(
+            old_mgr.probe_runtime(&managed_cfg).await,
+            DotNetRuntimeStatus::Missing {
+                source: DotNetActiveSource::Managed,
+                ..
+            }
+        ),
+        "expected Missing when managed folder lacks .NET 10",
+    )?;
+
+    let custom_dir = stage_fake_dotnet(
+        dir.path(),
+        "custom-dotnet",
+        "Microsoft.NETCore.App 10.0.12 [C:\\custom\\shared\\Microsoft.NETCore.App]\n",
+        "",
+        0,
+    )?;
+    let custom_cfg = AppConfig {
+        dotnet_mode: DotNetInstallMode::Manual,
+        custom_dotnet_root: Some(custom_dir.clone()),
+        ..AppConfig::default()
+    };
+    ensure_eq(
+        &mgr.probe_runtime(&custom_cfg).await,
+        &DotNetRuntimeStatus::Ready {
+            source: DotNetActiveSource::ManualCustom,
+            version: Some("10.0.12".to_owned()),
+            dotnet_root: Some(custom_dir),
+        },
+        "manual custom ready probe",
+    )?;
+
+    let fail_dir = stage_fake_dotnet(dir.path(), "custom-fail", "", "host crashed", 1)?;
+    let fail_cfg = AppConfig {
+        dotnet_mode: DotNetInstallMode::Manual,
+        custom_dotnet_root: Some(fail_dir),
+        ..AppConfig::default()
+    };
+    ensure(
+        matches!(
+            mgr.probe_runtime(&fail_cfg).await,
+            DotNetRuntimeStatus::Missing {
+                source: DotNetActiveSource::ManualCustom,
+                ..
+            }
+        ),
+        "expected Missing when custom dotnet exits non-zero",
+    )?;
+
+    Ok(())
+}
+
 async fn run_all_tests() -> bool {
-    let cases: [(&str, TestResult); 10] = [
+    let cases: [(&str, TestResult); 11] = [
         (
             "probe_health_covers_not_installed_ready_dotnet_missing_and_launch_failed",
             test_probe_health().await,
@@ -984,6 +1101,10 @@ async fn run_all_tests() -> bool {
         (
             "runner_forwards_dotnet_root_env_only_when_set",
             test_runner_forwards_dotnet_root_env_only_when_set().await,
+        ),
+        (
+            "dotnet_probe_runtime_managed_and_custom_modes",
+            test_dotnet_probe_runtime_managed_and_custom_modes().await,
         ),
     ];
 

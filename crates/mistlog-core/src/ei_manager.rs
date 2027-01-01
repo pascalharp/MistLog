@@ -122,34 +122,6 @@ impl EiManager {
         default_executable_path(&self.ei_dir).is_file()
     }
 
-    /// Removes the managed `GW2EICLI` directory and any leftover staging/download artifacts.
-    /// Returns `Ok(true)` if the managed directory existed and was removed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MistLogError::IoPath`] if removing the managed directory fails.
-    pub fn remove_managed_install(&self) -> Result<bool> {
-        let parent = self
-            .ei_dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let dir_name = self
-            .ei_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("ei");
-        let _ = fs::remove_file(parent.join(format!("{dir_name}.download.zip")));
-        let _ = fs::remove_dir_all(parent.join(format!("{dir_name}.staging")));
-        let _ = fs::remove_dir_all(parent.join(format!("{dir_name}.backup")));
-
-        if !self.ei_dir.exists() {
-            return Ok(false);
-        }
-        fs::remove_dir_all(&self.ei_dir).map_err(|err| MistLogError::io_path(&self.ei_dir, err))?;
-        Ok(true)
-    }
-
     pub fn installed_version(&self) -> Option<String> {
         let content = fs::read_to_string(self.ei_dir.join(EI_VERSION_FILE)).ok()?;
         let trimmed = content.trim();
@@ -394,6 +366,7 @@ pub(crate) fn build_invocation_command(executable: &Path, dotnet_root: Option<&P
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     if let Some(root) = dotnet_root {
         cmd.env("DOTNET_ROOT", root);
+        cmd.env("DOTNET_ROOT_X64", root);
         cmd.env("DOTNET_MULTILEVEL_LOOKUP", "0");
     }
     cmd

@@ -209,7 +209,7 @@ async fn rejects_zip_slip_archive_entries() {
 }
 
 #[tokio::test]
-async fn failed_update_preserves_existing_install_and_remove_cleans_up() {
+async fn failed_update_preserves_existing_install() {
     let server = MockServer::start().await;
     let bad_zip = make_zip(&[("../bad.dll", b"evil")]).unwrap();
     let bad_hash = sha512_hex(&bad_zip);
@@ -254,10 +254,6 @@ async fn failed_update_preserves_existing_install_and_remove_cleans_up() {
         fs::read(dotnet_dir.join(DOTNET_WINDOWS_EXE)).unwrap(),
         b"v10.0.16"
     );
-
-    assert!(mgr.remove_managed_install().unwrap());
-    assert!(!mgr.has_managed_install());
-    assert!(!mgr.remove_managed_install().unwrap());
 }
 
 #[tokio::test]
@@ -303,4 +299,50 @@ async fn reports_missing_win_x64_zip_asset_and_cancellation() {
     cancelled.cancel();
     let cancel_err = mgr.check_latest_release(cancelled).await.unwrap_err();
     assert!(matches!(cancel_err, MistLogError::Cancelled));
+}
+
+#[tokio::test]
+async fn rejects_malformed_sha512_metadata_and_parses_prerelease_versions() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bad-hash.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(releases_json(
+            "10.0.16",
+            &format!("{}/dotnet.zip", server.uri()),
+            "not-a-valid-sha512",
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/prerelease.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(releases_json(
+            "10.0.17-rc.1",
+            &format!("{}/dotnet.zip", server.uri()),
+            &"b".repeat(128),
+        )))
+        .mount(&server)
+        .await;
+
+    let dir = tempdir().unwrap();
+    let bad_mgr = DotNetManager::with_client(
+        dir.path().join("dotnet"),
+        &format!("{}/bad-hash.json", server.uri()),
+        no_proxy_client().unwrap(),
+    );
+    let err = bad_mgr
+        .check_latest_release(CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MistLogError::DotNetReleaseAssetMissing(_)));
+
+    let pre_mgr = DotNetManager::with_client(
+        dir.path().join("dotnet"),
+        &format!("{}/prerelease.json", server.uri()),
+        no_proxy_client().unwrap(),
+    );
+    let rel = pre_mgr
+        .check_latest_release(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rel.version, "10.0.17-rc.1");
 }

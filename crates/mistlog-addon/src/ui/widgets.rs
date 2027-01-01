@@ -1139,3 +1139,41 @@ pub fn draw_disclosure_chevron(
         .filled(true)
         .build();
 }
+
+/// Renders colored text with word wrapping at the current content width.
+pub fn text_colored_wrapped(ui: &Ui<'_>, color: [f32; 4], text: &str) {
+    let _token = ui.push_style_color(StyleColor::Text, color);
+    ui.text_wrapped(text);
+}
+
+/// Trims whitespace and surrounding double/single quotes (such as Windows "Copy as path").
+pub fn normalize_user_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    (!unquoted.is_empty()).then(|| std::path::PathBuf::from(unquoted))
+}
+
+/// Normalizes a user-entered `GW2EICLI` path, stripping quotes and appending
+/// `GuildWars2EliteInsights-CLI.exe` when a directory containing it is pasted.
+pub fn normalize_ei_exe_path(raw: &str) -> Option<std::path::PathBuf> {
+    let path = normalize_user_path(raw)?;
+    if path.is_dir() {
+        let candidate = path.join(mistlog_core::constants::EI_WINDOWS_EXE);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    Some(path)
+}

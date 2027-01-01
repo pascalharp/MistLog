@@ -17,7 +17,7 @@ MistLog is an addon for [Raidcore Nexus](https://raidcore.gg/Nexus). It reads yo
 
 - [Raidcore Nexus](https://raidcore.gg/Nexus)
 - [ArcDPS](https://www.deltaconnected.com/arcdps/) with combat logging enabled
-- [.NET 10 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (MistLog downloads Elite Insights for you automatically and will tell you if .NET 10 is missing, including setup hints for Steam / Linux Proton)
+- [.NET 10 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (optional: MistLog offers one-click addon-scoped installs for both .NET 10 and Elite Insights, or you can use your own system/custom installs)
 
 ## Installation
 

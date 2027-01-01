@@ -15,7 +15,8 @@ use crate::state::{
 };
 use crate::ui::widgets::{
     COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE, align_right_on_same_line, danger_button,
-    disabled_button_with_tooltip, help_marker, section_header, status_dot,
+    disabled_button_with_tooltip, help_marker, normalize_ei_exe_path, normalize_user_path,
+    section_header, status_dot, text_colored_wrapped,
 };
 
 const COLOR_WARN: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
@@ -37,7 +38,6 @@ struct OptionsInputState {
     token_copied_until: Option<Instant>,
     confirm_clear_reports: bool,
     confirm_clear_html: bool,
-    confirm_remove_dotnet: bool,
     copied_until: Option<Instant>,
     shell_error: Option<String>,
 }
@@ -60,7 +60,6 @@ impl OptionsInputState {
             token_copied_until: None,
             confirm_clear_reports: false,
             confirm_clear_html: false,
-            confirm_remove_dotnet: false,
             copied_until: None,
             shell_error: None,
         }
@@ -91,11 +90,6 @@ impl OptionsInputState {
 }
 
 static INPUT_STATE: Mutex<Option<OptionsInputState>> = Mutex::new(None);
-
-fn opt_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-}
 
 fn u64_to_i32(v: u64) -> i32 {
     i32::try_from(v).unwrap_or(i32::MAX)
@@ -218,13 +212,13 @@ fn render_header_bar(ui: &Ui<'_>, snap: &UiSnapshot, show_window_shortcuts: bool
                 format!("Parser Ready (EI {ei_v} | .NET {dn_v})"),
             )
         }
-        (_, Some(EiRuntimeStatus::Ready { version, .. })) => {
-            let ver = version.as_deref().unwrap_or("unknown");
-            (COLOR_KILL, format!("Elite Insights Ready ({ver})"))
-        }
         (Some(DotNetRuntimeStatus::Missing { .. }), _)
         | (_, Some(EiRuntimeStatus::DotNetMissing { .. })) => {
             (COLOR_WIPE, ".NET 10 Missing".to_owned())
+        }
+        (_, Some(EiRuntimeStatus::Ready { version, .. })) => {
+            let ver = version.as_deref().unwrap_or("unknown");
+            (COLOR_KILL, format!("Elite Insights Ready ({ver})"))
         }
         (_, Some(EiRuntimeStatus::NotInstalled)) => {
             (COLOR_WARN, "Elite Insights Not Installed".to_owned())
@@ -321,22 +315,6 @@ fn render_runtime_and_parser_section(
     render_ei_settings(ui, snap, state);
 }
 
-fn render_confirm_remove_button(ui: &Ui<'_>, tag: &str, confirming: &mut bool) -> bool {
-    if *confirming {
-        if danger_button(ui, &format!("Confirm Remove##{tag}")) {
-            *confirming = false;
-            return true;
-        }
-        ui.same_line_with_spacing(0.0, 4.0);
-        if ui.button(format!("Cancel##{tag}")) {
-            *confirming = false;
-        }
-    } else if ui.button(format!("Remove##{tag}")) {
-        *confirming = true;
-    }
-    false
-}
-
 fn render_action_message(ui: &Ui<'_>, msg: &str) {
     let color = if msg.starts_with("Verified:")
         || msg.starts_with("Up to date")
@@ -353,7 +331,7 @@ fn render_action_message(ui: &Ui<'_>, msg: &str) {
     } else {
         COLOR_TEXT_MUTED
     };
-    ui.text_colored(color, msg);
+    text_colored_wrapped(ui, color, msg);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -370,7 +348,7 @@ fn render_dotnet_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInp
                 DotNetActiveSource::ManualSystem => "Manual (System)",
                 DotNetActiveSource::ManualCustom => "Manual (Custom)",
             };
-            (COLOR_KILL, format!("Ready - {mode} v{ver}"))
+            (COLOR_KILL, format!("Ready - {mode} (v{ver})"))
         }
         Some(DotNetRuntimeStatus::Missing { source, .. }) => {
             let mode = match source {
@@ -488,7 +466,7 @@ fn render_dotnet_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInp
             send_if_changed(cfg, next);
         } else if committed {
             let mut next = cfg.clone();
-            next.custom_dotnet_root = opt_path(&state.custom_dotnet_root);
+            next.custom_dotnet_root = normalize_user_path(&state.custom_dotnet_root);
             send_if_changed(cfg, next);
         }
 
@@ -502,6 +480,9 @@ fn render_dotnet_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInp
                     Err(err) => state.shell_error = Some(err.to_string()),
                 }
             }
+            if ui.is_item_hovered() {
+                ui.tooltip_text(DOTNET_DOWNLOAD_URL);
+            }
             ui.same_line_with_spacing(0.0, 6.0);
             if ui.button("Copy Link##opts_dotnet_copy") {
                 ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
@@ -513,19 +494,6 @@ fn render_dotnet_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInp
             {
                 ui.same_line_with_spacing(0.0, 6.0);
                 ui.text_colored(COLOR_KILL, "Copied!");
-            }
-        }
-
-        if snap.dotnet_managed_installed {
-            let ver = snap.dotnet_managed_version.as_deref().unwrap_or("unknown");
-            ui.text_colored(COLOR_TEXT_MUTED, format!("Managed copy on disk (v{ver})"));
-            ui.same_line_with_spacing(0.0, 8.0);
-            if render_confirm_remove_button(
-                ui,
-                "remove_dotnet_disk",
-                &mut state.confirm_remove_dotnet,
-            ) {
-                send_command(EngineCommand::RemoveManagedDotNet);
             }
         }
 
@@ -639,7 +607,7 @@ fn render_ei_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputSt
 
     let mut mode = cfg.ei_mode;
     if ui.radio_button(
-        "Manual (Custom GW2EICLI.exe)##ei_manual",
+        "Manual (Custom Executable)##ei_manual",
         &mut mode,
         EiInstallMode::Manual,
     ) && mode != cfg.ei_mode
@@ -687,7 +655,7 @@ fn render_ei_settings(ui: &Ui<'_>, snap: &UiSnapshot, state: &mut OptionsInputSt
             send_if_changed(cfg, next);
         } else if committed {
             let mut next = cfg.clone();
-            next.custom_ei_path = opt_path(&state.custom_ei_path);
+            next.custom_ei_path = normalize_ei_exe_path(&state.custom_ei_path);
             send_if_changed(cfg, next);
         }
 
@@ -1093,7 +1061,7 @@ fn render_confirm_clear_button(ui: &Ui<'_>, tag: &str, confirming: &mut bool) ->
 fn render_advanced_section(ui: &Ui<'_>, cfg: &AppConfig, state: &mut OptionsInputState) {
     ui.dummy([0.0, 3.0]);
     if !ui.collapsing_header(
-        "Advanced (Custom Paths & Parser Memory)##advanced",
+        "Advanced (Log Folder, Memory & Cache Limits)##advanced",
         TreeNodeFlags::empty(),
     ) {
         return;
@@ -1219,7 +1187,7 @@ fn render_path_row(
         send_if_changed(cfg, next);
     } else if committed {
         let mut next = cfg.clone();
-        assign(&mut next, opt_path(buffer));
+        assign(&mut next, normalize_user_path(buffer));
         send_if_changed(cfg, next);
     }
 }

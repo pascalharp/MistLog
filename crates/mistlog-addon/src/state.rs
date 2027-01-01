@@ -86,7 +86,6 @@ pub enum EngineCommand {
     CheckDotNetUpdates,
     InstallOrUpdateDotNet,
     VerifyDotNet,
-    RemoveManagedDotNet,
     ApplyConfig(AppConfig),
     ClearReportCache,
     ClearHtmlCache,
@@ -107,7 +106,6 @@ pub struct UiSnapshot {
     pub html_cached_paths: Arc<HashMap<CacheKey, PathBuf>>,
     pub dotnet_status: Option<DotNetRuntimeStatus>,
     pub dotnet_managed_installed: bool,
-    pub dotnet_managed_version: Option<String>,
     pub dotnet_latest_release: Option<DotNetReleaseInfo>,
     pub dotnet_update_available: bool,
     pub dotnet_install_in_progress: bool,
@@ -115,7 +113,6 @@ pub struct UiSnapshot {
     pub dotnet_action_message: Option<String>,
     pub ei_status: Option<EiRuntimeStatus>,
     pub ei_managed_installed: bool,
-    pub ei_managed_version: Option<String>,
     pub ei_latest_release: Option<EiReleaseInfo>,
     pub ei_update_available: bool,
     pub ei_install_in_progress: bool,
@@ -162,7 +159,6 @@ impl UiSnapshot {
             html_cached_paths: Arc::new(HashMap::new()),
             dotnet_status: None,
             dotnet_managed_installed: false,
-            dotnet_managed_version: None,
             dotnet_latest_release: None,
             dotnet_update_available: false,
             dotnet_install_in_progress: false,
@@ -170,7 +166,6 @@ impl UiSnapshot {
             dotnet_action_message: None,
             ei_status: None,
             ei_managed_installed: false,
-            ei_managed_version: None,
             ei_latest_release: None,
             ei_update_available: false,
             ei_install_in_progress: false,
@@ -555,13 +550,51 @@ fn update_snapshot(snapshot: &RwLock<UiSnapshot>, f: impl FnOnce(&mut UiSnapshot
     }
 }
 
+fn parse_numeric_version_segments(raw: &str) -> Option<Vec<u64>> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next()?;
+    if core.is_empty() {
+        return None;
+    }
+    core.split('.').map(|seg| seg.parse::<u64>().ok()).collect()
+}
+
 fn is_newer_tag(installed: Option<&str>, latest_tag: &str) -> bool {
     let Some(inst) = installed else {
         return true;
     };
-    let clean_inst = inst.trim().trim_start_matches('v');
-    let clean_latest = latest_tag.trim().trim_start_matches('v');
-    !clean_latest.is_empty() && clean_inst != clean_latest
+    let latest_trimmed = latest_tag.trim();
+    if latest_trimmed.is_empty() {
+        return false;
+    }
+    if let (Some(inst_segs), Some(latest_segs)) = (
+        parse_numeric_version_segments(inst),
+        parse_numeric_version_segments(latest_trimmed),
+    ) {
+        let max_len = inst_segs.len().max(latest_segs.len());
+        for i in 0..max_len {
+            let a = inst_segs.get(i).copied().unwrap_or(0);
+            let b = latest_segs.get(i).copied().unwrap_or(0);
+            if b != a {
+                return b > a;
+            }
+        }
+        return false;
+    }
+    let clean_inst = inst
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| inst.trim().strip_prefix('V'))
+        .unwrap_or(inst.trim());
+    let clean_latest = latest_trimmed
+        .strip_prefix('v')
+        .or_else(|| latest_trimmed.strip_prefix('V'))
+        .unwrap_or(latest_trimmed);
+    clean_inst != clean_latest
 }
 
 fn log_entry_from_archive(entry: &ArchiveEntry) -> LogEntry {
@@ -591,19 +624,10 @@ fn ei_executable_from_status(status: Option<&EiRuntimeStatus>) -> Option<PathBuf
     }
 }
 
-fn ei_installed_version(
-    status: Option<&EiRuntimeStatus>,
-    mgr: Option<&EiManager>,
-    ei_mode: EiInstallMode,
-) -> Option<String> {
-    match status {
-        Some(EiRuntimeStatus::Ready {
-            version: Some(ver), ..
-        }) => Some(ver.clone()),
-        _ => (ei_mode == EiInstallMode::Managed)
-            .then(|| mgr.and_then(EiManager::installed_version))
-            .flatten(),
-    }
+enum ResolvedDotNet {
+    SystemDefault,
+    ExplicitRoot(PathBuf),
+    Unavailable(String),
 }
 
 impl EngineContext {
@@ -642,11 +666,45 @@ impl EngineContext {
         scan_error
     }
 
-    fn active_dotnet_root(&self) -> Option<PathBuf> {
+    fn resolve_active_dotnet(&self) -> ResolvedDotNet {
         match &self.dotnet_status {
-            Some(DotNetRuntimeStatus::Ready { dotnet_root, .. }) => dotnet_root.clone(),
-            _ => None,
+            Some(DotNetRuntimeStatus::Ready {
+                dotnet_root: Some(root),
+                ..
+            }) => ResolvedDotNet::ExplicitRoot(root.clone()),
+            Some(DotNetRuntimeStatus::Ready {
+                source: mistlog_core::DotNetActiveSource::ManualSystem,
+                dotnet_root: None,
+                ..
+            }) => ResolvedDotNet::SystemDefault,
+            Some(DotNetRuntimeStatus::Ready {
+                dotnet_root: None, ..
+            }) => ResolvedDotNet::Unavailable(
+                "Active .NET 10 runtime path could not be resolved.".to_owned(),
+            ),
+            Some(DotNetRuntimeStatus::Missing { details, .. }) => {
+                ResolvedDotNet::Unavailable(details.clone())
+            }
+            None => {
+                ResolvedDotNet::Unavailable(".NET 10 runtime has not been probed yet.".to_owned())
+            }
         }
+    }
+
+    fn resolve_ready_runtime(&self) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
+        let Some(executable) = ei_executable_from_status(self.ei_status.as_ref()) else {
+            return Err("Elite Insights is not ready. Install or verify it in MistLog Settings.");
+        };
+        let dotnet_root = match self.resolve_active_dotnet() {
+            ResolvedDotNet::SystemDefault => None,
+            ResolvedDotNet::ExplicitRoot(root) => Some(root),
+            ResolvedDotNet::Unavailable(_) => {
+                return Err(
+                    "Active .NET 10 runtime is not ready. Configure it in MistLog Settings.",
+                );
+            }
+        };
+        Ok((executable, dotnet_root))
     }
 
     async fn probe_runtimes(&mut self) {
@@ -664,7 +722,6 @@ impl EngineContext {
             update_snapshot(&self.snapshot, |snap| {
                 snap.dotnet_status = Some(dotnet_status);
                 snap.dotnet_managed_installed = managed_installed;
-                snap.dotnet_managed_version = managed_version;
                 snap.dotnet_update_available = update_avail;
             });
         }
@@ -672,10 +729,23 @@ impl EngineContext {
         let Some(ei_mgr) = self.ei_manager.clone() else {
             return;
         };
-        let dotnet_root = self.active_dotnet_root();
-        let status = ei_mgr
-            .probe_health(&self.config, dotnet_root.as_deref())
-            .await;
+        let status = match self.resolve_active_dotnet() {
+            ResolvedDotNet::Unavailable(details) => {
+                if ei_mgr.resolve_executable(&self.config).is_some() {
+                    EiRuntimeStatus::DotNetMissing {
+                        details,
+                        install_hint: "Install or configure a .NET 10 runtime in MistLog Settings."
+                            .to_owned(),
+                    }
+                } else {
+                    EiRuntimeStatus::NotInstalled
+                }
+            }
+            ResolvedDotNet::SystemDefault => ei_mgr.probe_health(&self.config, None).await,
+            ResolvedDotNet::ExplicitRoot(root) => {
+                ei_mgr.probe_health(&self.config, Some(&root)).await
+            }
+        };
         tracing::info!(?status, "probed GW2EICLI runtime health");
         let is_ready = matches!(status, EiRuntimeStatus::Ready { .. });
         let managed_installed = ei_mgr.has_managed_install();
@@ -689,7 +759,6 @@ impl EngineContext {
         update_snapshot(&self.snapshot, |snap| {
             snap.ei_status = Some(status);
             snap.ei_managed_installed = managed_installed;
-            snap.ei_managed_version = managed_version;
             snap.ei_update_available = ei_update_avail;
             if is_ready {
                 snap.parse_error = None;
@@ -1024,7 +1093,11 @@ impl EngineContext {
     }
 
     fn maybe_spawn_next_job(&mut self) {
-        if self.active_job.is_some() {
+        if self.active_job.is_some()
+            || self.ei_install_in_progress
+            || self.dotnet_install_in_progress
+        {
+            self.publish_batch_progress();
             return;
         }
         if let Some(high) = self.high_queue.pop_front() {
@@ -1078,16 +1151,16 @@ impl EngineContext {
     }
 
     fn dispatch_batch_items(&mut self, batch_items: Vec<WorkItem>) {
-        let Some(executable) = ei_executable_from_status(self.ei_status.as_ref()) else {
-            update_snapshot(&self.snapshot, |snap| {
-                snap.parsing_key = None;
-                snap.parse_in_progress = None;
-                snap.parse_error = Some(
-                    "Elite Insights is not ready. Install or verify it in MistLog Settings."
-                        .to_owned(),
-                );
-            });
-            return;
+        let (executable, dotnet_root) = match self.resolve_ready_runtime() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                update_snapshot(&self.snapshot, |snap| {
+                    snap.parsing_key = None;
+                    snap.parse_in_progress = None;
+                    snap.parse_error = Some(msg.to_owned());
+                });
+                return;
+            }
         };
 
         let mut entries = Vec::with_capacity(batch_items.len());
@@ -1114,7 +1187,6 @@ impl EngineContext {
         let tx = self.internal_tx.clone();
         let work_dir = self.addon_dir.join("work");
         let memory_limit_mb = self.config.ei_memory_limit_mb;
-        let dotnet_root = self.active_dotnet_root();
         let store_handle = self.store_handle();
         let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
 
@@ -1188,8 +1260,7 @@ impl EngineContext {
         self.publish_batch_progress();
     }
 
-    fn handle_dispatch_without_ei(&mut self, item: &WorkItem) {
-        let msg = "Elite Insights is not ready. Install or verify it in MistLog Settings.";
+    fn handle_dispatch_without_runtime(&mut self, item: &WorkItem, msg: &str) {
         match item.kind() {
             ActiveJobKind::Html => {
                 update_snapshot(&self.snapshot, |snap| {
@@ -1216,9 +1287,12 @@ impl EngineContext {
     }
 
     fn dispatch_single_item(&mut self, item: WorkItem) {
-        let Some(executable) = ei_executable_from_status(self.ei_status.as_ref()) else {
-            self.handle_dispatch_without_ei(&item);
-            return;
+        let (executable, dotnet_root) = match self.resolve_ready_runtime() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.handle_dispatch_without_runtime(&item, msg);
+                return;
+            }
         };
 
         let active_key = item.key().clone();
@@ -1249,6 +1323,7 @@ impl EngineContext {
             } => {
                 self.spawn_parse_job(
                     executable,
+                    dotnet_root,
                     work_dir,
                     memory_limit_mb,
                     task_cancel,
@@ -1268,6 +1343,7 @@ impl EngineContext {
             } => {
                 self.spawn_html_job(
                     executable,
+                    dotnet_root,
                     work_dir,
                     memory_limit_mb,
                     task_cancel,
@@ -1286,6 +1362,7 @@ impl EngineContext {
             } => {
                 self.spawn_wingman_ei_job(
                     executable,
+                    dotnet_root,
                     work_dir,
                     memory_limit_mb,
                     task_cancel,
@@ -1316,6 +1393,7 @@ impl EngineContext {
     fn spawn_parse_job(
         &self,
         executable: PathBuf,
+        dotnet_root: Option<PathBuf>,
         work_dir: PathBuf,
         memory_limit_mb: u64,
         task_cancel: CancellationToken,
@@ -1336,7 +1414,6 @@ impl EngineContext {
         let store_handle = self.store_handle();
         let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
         let log_path = entry.path.clone();
-        let dotnet_root = self.active_dotnet_root();
 
         tokio::spawn(async move {
             let runner =
@@ -1413,6 +1490,7 @@ impl EngineContext {
     fn spawn_html_job(
         &self,
         executable: PathBuf,
+        dotnet_root: Option<PathBuf>,
         work_dir: PathBuf,
         memory_limit_mb: u64,
         task_cancel: CancellationToken,
@@ -1439,7 +1517,6 @@ impl EngineContext {
             )
         });
 
-        let dotnet_root = self.active_dotnet_root();
         tokio::spawn(async move {
             let runner =
                 EiRunner::new(executable, work_dir, memory_limit_mb).with_dotnet_root(dotnet_root);
@@ -1567,9 +1644,6 @@ impl EngineContext {
             }
             EngineCommand::VerifyDotNet => {
                 self.handle_verify_dotnet().await;
-            }
-            EngineCommand::RemoveManagedDotNet => {
-                self.handle_remove_managed_dotnet().await;
             }
             EngineCommand::ApplyConfig(new_cfg) => {
                 self.handle_apply_config(new_cfg).await;
@@ -1952,6 +2026,26 @@ impl EngineContext {
         if self.ei_install_in_progress {
             return;
         }
+        if self
+            .active_job
+            .as_ref()
+            .is_some_and(|job| job.priority == JobPriority::High)
+        {
+            update_snapshot(&self.snapshot, |snap| {
+                snap.ei_action_message = Some(
+                    "Wait for the active Elite Insights task to finish before installing or updating."
+                        .to_owned(),
+                );
+            });
+            return;
+        }
+        if self
+            .active_job
+            .as_ref()
+            .is_some_and(|job| job.priority == JobPriority::Low)
+        {
+            self.cancel_low_priority_job_except(None, true);
+        }
         let Some(manager) = self.ei_manager.clone() else {
             update_snapshot(&self.snapshot, |snap| {
                 snap.ei_action_message = Some("EiManager unavailable.".to_owned());
@@ -2007,6 +2101,26 @@ impl EngineContext {
     fn spawn_dotnet_install_or_update(&mut self) {
         if self.dotnet_install_in_progress {
             return;
+        }
+        if self
+            .active_job
+            .as_ref()
+            .is_some_and(|job| job.priority == JobPriority::High)
+        {
+            update_snapshot(&self.snapshot, |snap| {
+                snap.dotnet_action_message = Some(
+                    "Wait for the active Elite Insights task to finish before installing or updating."
+                        .to_owned(),
+                );
+            });
+            return;
+        }
+        if self
+            .active_job
+            .as_ref()
+            .is_some_and(|job| job.priority == JobPriority::Low)
+        {
+            self.cancel_low_priority_job_except(None, true);
         }
         let Some(manager) = self.dotnet_manager.clone() else {
             update_snapshot(&self.snapshot, |snap| {
@@ -2103,54 +2217,6 @@ impl EngineContext {
             snap.ei_verifying = false;
             snap.ei_action_message = Some(msg);
         });
-    }
-
-    async fn handle_remove_managed_dotnet(&mut self) {
-        if self.active_job.is_some() {
-            update_snapshot(&self.snapshot, |snap| {
-                snap.dotnet_action_message = Some(
-                    "Wait for the active Elite Insights job to finish before removing managed .NET."
-                        .to_owned(),
-                );
-            });
-            return;
-        }
-        let Some(manager) = self.dotnet_manager.clone() else {
-            return;
-        };
-        let res = tokio::task::spawn_blocking(move || manager.remove_managed_install()).await;
-        match res {
-            Ok(Ok(removed)) => {
-                if self.config.dotnet_mode == DotNetInstallMode::Managed {
-                    self.config.dotnet_mode = DotNetInstallMode::Manual;
-                    let cfg_err = self.save_config_async(&self.config).await;
-                    let cfg_copy = self.config.clone();
-                    update_snapshot(&self.snapshot, |snap| {
-                        snap.config = cfg_copy;
-                        snap.config_revision = snap.config_revision.saturating_add(1);
-                        snap.config_error = cfg_err;
-                    });
-                }
-                let msg = if removed {
-                    "Removed managed .NET 10 runtime files.".to_owned()
-                } else {
-                    "No managed .NET 10 files found.".to_owned()
-                };
-                self.probe_runtimes().await;
-                update_snapshot(&self.snapshot, |snap| {
-                    snap.dotnet_action_message = Some(msg);
-                });
-            }
-            Ok(Err(err)) => {
-                update_snapshot(&self.snapshot, |snap| {
-                    snap.dotnet_action_message =
-                        Some(format!("Failed to remove managed .NET 10: {err}"));
-                });
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "remove managed .NET task panicked");
-            }
-        }
     }
 
     async fn save_config_async(&self, cfg: &AppConfig) -> Option<String> {
@@ -2252,11 +2318,66 @@ impl EngineContext {
 
         if runtime_changed {
             self.probe_runtimes().await;
+            self.publish_runtime_config_messages();
         }
 
         if backlog_settings_changed {
             self.sync_backlog_after_config();
         }
+    }
+
+    fn publish_runtime_config_messages(&self) {
+        let dotnet_msg_update = match &self.dotnet_status {
+            Some(DotNetRuntimeStatus::Missing {
+                source: mistlog_core::DotNetActiveSource::ManualCustom,
+                details,
+            }) => Some(Some(format!("Not ready: {details}"))),
+            Some(DotNetRuntimeStatus::Ready { .. }) => Some(None),
+            _ => None,
+        };
+        let ei_msg_update = match &self.ei_status {
+            Some(EiRuntimeStatus::LaunchFailed { details }) => {
+                let short = details.lines().next().unwrap_or(details);
+                Some(Some(format!("Not ready: {short}")))
+            }
+            Some(EiRuntimeStatus::NotInstalled)
+                if self.config.ei_mode == EiInstallMode::Manual
+                    && self.config.custom_ei_path.is_some() =>
+            {
+                Some(Some(
+                    "Not ready: GW2EICLI executable was not found at the specified path."
+                        .to_owned(),
+                ))
+            }
+            Some(EiRuntimeStatus::Ready { .. }) => Some(None),
+            _ => None,
+        };
+        update_snapshot(&self.snapshot, |snap| {
+            match dotnet_msg_update {
+                Some(Some(msg)) => snap.dotnet_action_message = Some(msg),
+                Some(None)
+                    if snap
+                        .dotnet_action_message
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("Not ready:")) =>
+                {
+                    snap.dotnet_action_message = None;
+                }
+                _ => {}
+            }
+            match ei_msg_update {
+                Some(Some(msg)) => snap.ei_action_message = Some(msg),
+                Some(None)
+                    if snap
+                        .ei_action_message
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("Not ready:")) =>
+                {
+                    snap.ei_action_message = None;
+                }
+                _ => {}
+            }
+        });
     }
 
     fn sync_backlog_after_config(&mut self) {
@@ -2386,11 +2507,7 @@ impl EngineContext {
     ) {
         match res {
             Ok(release) => {
-                let installed = ei_installed_version(
-                    self.ei_status.as_ref(),
-                    self.ei_manager.as_deref(),
-                    self.config.ei_mode,
-                );
+                let installed = self.ei_manager.as_ref().and_then(|m| m.installed_version());
                 let managed_installed = self
                     .ei_manager
                     .as_ref()
@@ -2450,11 +2567,18 @@ impl EngineContext {
                     });
                 }
                 self.probe_runtimes().await;
+                let display_tag = if tag.starts_with('v') || tag.starts_with('V') {
+                    tag
+                } else {
+                    format!("v{tag}")
+                };
                 update_snapshot(&self.snapshot, |snap| {
                     snap.ei_install_in_progress = false;
                     snap.ei_update_available = false;
-                    snap.ei_action_message = Some(format!("Installed Managed GW2EICLI {tag}."));
+                    snap.ei_action_message =
+                        Some(format!("Installed Elite Insights ({display_tag})."));
                 });
+                self.maybe_spawn_next_job();
             }
             Err(err) => {
                 tracing::warn!(error = %err, "GW2EICLI install/update failed");
@@ -2462,6 +2586,7 @@ impl EngineContext {
                     snap.ei_install_in_progress = false;
                     snap.ei_action_message = Some(format!("Install failed: {err}"));
                 });
+                self.maybe_spawn_next_job();
             }
         }
     }
@@ -2539,8 +2664,9 @@ impl EngineContext {
                 update_snapshot(&self.snapshot, |snap| {
                     snap.dotnet_install_in_progress = false;
                     snap.dotnet_update_available = false;
-                    snap.dotnet_action_message = Some(format!("Installed Managed .NET {version}."));
+                    snap.dotnet_action_message = Some(format!("Installed .NET 10 (v{version})."));
                 });
+                self.maybe_spawn_next_job();
             }
             Err(err) => {
                 tracing::warn!(error = %err, ".NET 10 runtime install/update failed");
@@ -2548,6 +2674,7 @@ impl EngineContext {
                     snap.dotnet_install_in_progress = false;
                     snap.dotnet_action_message = Some(format!("Install failed: {err}"));
                 });
+                self.maybe_spawn_next_job();
             }
         }
     }
@@ -3238,6 +3365,7 @@ impl EngineContext {
     fn spawn_wingman_ei_job(
         &self,
         executable: PathBuf,
+        dotnet_root: Option<PathBuf>,
         work_dir: PathBuf,
         memory_limit_mb: u64,
         task_cancel: CancellationToken,
@@ -3249,7 +3377,6 @@ impl EngineContext {
     ) {
         let store_handle = self.store_handle();
         let logs_dir = self.resolved_logs_dir.as_ref().map(|r| r.path.clone());
-        let dotnet_root = self.active_dotnet_root();
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -4392,5 +4519,57 @@ mod tests {
         assert_eq!(ctx.low_queue.len(), 1);
         assert_eq!(ctx.low_queue[0].key(), &wm_key);
         assert!(ctx.low_queue[0].wingman_copy_after());
+    }
+
+    #[test]
+    fn is_newer_tag_compares_numeric_versions_monotonically() {
+        assert!(is_newer_tag(None, "v3.34.1"));
+        assert!(!is_newer_tag(Some("v3.34.1.0"), "v3.34.1"));
+        assert!(!is_newer_tag(Some("v3.34.1"), "v3.34.1.0"));
+        assert!(!is_newer_tag(Some("10.0.17"), "10.0.16"));
+        assert!(is_newer_tag(Some("10.0.16"), "10.0.17"));
+        assert!(is_newer_tag(Some("3.9.0"), "v3.10.0"));
+        assert!(!is_newer_tag(Some("10.0.16"), "v10.0.16"));
+        assert!(!is_newer_tag(Some("10.0.16"), ""));
+    }
+
+    #[test]
+    fn manual_ei_version_does_not_mark_up_to_date_managed_ei_as_outdated() {
+        let base = std::env::temp_dir().join(format!("mistlog-ei-ver-test-{}", std::process::id()));
+        let ei_dir = base.join("ei");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ei_dir).unwrap();
+        std::fs::write(
+            ei_dir.join(mistlog_core::constants::EI_WINDOWS_EXE),
+            b"fake-exe",
+        )
+        .unwrap();
+        std::fs::write(
+            ei_dir.join(mistlog_core::constants::EI_VERSION_FILE),
+            "v3.34.1\n",
+        )
+        .unwrap();
+
+        let mut ctx = test_engine_context();
+        ctx.ei_manager = Some(Arc::new(EiManager::new(ei_dir).unwrap()));
+        ctx.config.ei_mode = EiInstallMode::Manual;
+        ctx.ei_status = Some(EiRuntimeStatus::Ready {
+            executable: PathBuf::from(r"C:\Tools\GuildWars2EliteInsights-CLI.exe"),
+            version: Some("v3.30.0".to_owned()),
+            source: EiInstallMode::Manual,
+        });
+
+        let release = EiReleaseInfo {
+            tag_name: "v3.34.1".to_owned(),
+            asset_url: "https://example.invalid/GW2EICLI.zip".to_owned(),
+            asset_size: 1,
+            sha256_digest: None,
+        };
+        ctx.handle_ei_release_checked(Ok(release), false);
+
+        let snap = ctx.snapshot.read().unwrap();
+        assert!(!snap.ei_update_available);
+        drop(snap);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

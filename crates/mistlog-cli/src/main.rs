@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use mistlog_core::constants::ADDON_NAME;
+use mistlog_core::constants::{ADDON_NAME, DOTNET_WINDOWS_EXE};
 use mistlog_core::{
     AppConfig, ArchiveFilter, CacheKey, DEFAULT_MECHANIC_WINDOW_MS, DEFAULT_WIPE_TRIAGE_INCIDENTS,
     DotNetActiveSource, DotNetInstallMode, DotNetManager, DotNetRuntimeStatus, DpsReportClient,
@@ -506,6 +506,20 @@ async fn run_ei_install(ei_dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn resolve_cli_dotnet_root(explicit: Option<PathBuf>, ei_dir: &Path) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let candidates = [
+        ei_dir.parent().map(|p| p.join("dotnet")),
+        Some(PathBuf::from("./dotnet")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.join(DOTNET_WINDOWS_EXE).is_file())
+}
+
 async fn run_ei_status(args: &[String]) -> Result<()> {
     let mut ei_dir = PathBuf::from("./ei");
     let mut dotnet_root: Option<PathBuf> = None;
@@ -528,6 +542,7 @@ async fn run_ei_status(args: &[String]) -> Result<()> {
         }
     }
 
+    let dotnet_root = resolve_cli_dotnet_root(dotnet_root, &ei_dir);
     let mgr = EiManager::new(ei_dir)?;
     match mgr
         .probe_health(&AppConfig::default(), dotnet_root.as_deref())
@@ -584,6 +599,7 @@ async fn run_raw_parse(args: &[String]) -> Result<()> {
         }
     }
 
+    let dotnet_root = resolve_cli_dotnet_root(dotnet_root, &ei_dir);
     let mgr = EiManager::new(ei_dir)?;
     let cfg = AppConfig::default();
     let executable = mgr
@@ -819,6 +835,7 @@ async fn run_wingman_upload(args: &[String]) -> Result<()> {
         }
     }
 
+    let dotnet_root = resolve_cli_dotnet_root(dotnet_root, &ei_dir);
     let mgr = EiManager::new(ei_dir)?;
     let cfg = AppConfig::default();
     let executable = mgr

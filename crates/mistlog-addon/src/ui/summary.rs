@@ -5,7 +5,7 @@ use mistlog_core::{
     ArchiveEntry, CacheKey, CompactReport, DotNetActiveSource, DotNetRuntimeStatus, EiInstallMode,
     EiRuntimeStatus, EncounterCategory, open_in_shell,
 };
-use nexus::imgui::{ChildWindow, Ui};
+use nexus::imgui::{ChildWindow, TreeNodeFlags, Ui};
 
 use crate::format::{
     compute_phase_rows, format_banner_outcome, format_duration_long, format_full_time,
@@ -19,9 +19,10 @@ use crate::ui::tab_mechanics::{MechanicsTabState, render_mechanics_tab};
 use crate::ui::widgets::{
     ActionButtonClick, ActionButtonState, COLOR_ACCENT, COLOR_KILL, COLOR_TEXT_MUTED, COLOR_WIPE,
     accent_button, align_right_on_same_line, danger_button, disabled_button_with_tooltip,
-    icon_button_dock, icon_button_pin, icon_button_trash, icon_button_undock, phase_chip,
-    render_busy_pill, render_spinner, segmented_toggle_pair, segmented_toggle_pair_width,
-    status_action_button, trash_button_width, underline_tab,
+    icon_button_dock, icon_button_pin, icon_button_trash, icon_button_undock,
+    normalize_ei_exe_path, phase_chip, render_busy_pill, render_spinner, segmented_toggle_pair,
+    segmented_toggle_pair_width, status_action_button, text_colored_wrapped, trash_button_width,
+    underline_tab,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -609,11 +610,10 @@ fn render_body(
     snap: &UiSnapshot,
     selected_entry: Option<&ArchiveEntry>,
 ) {
-    let dotnet_ready = matches!(snap.dotnet_status, Some(DotNetRuntimeStatus::Ready { .. }));
     let ei_ready = matches!(snap.ei_status, Some(EiRuntimeStatus::Ready { .. }));
 
     let Some(entry) = selected_entry else {
-        if snap.startup_complete && (!dotnet_ready || !ei_ready) {
+        if snap.startup_complete && !ei_ready {
             render_setup_checklist(ui, state, snap);
         } else {
             render_centered_message(ui, "Select a log on the left or finish an encounter.", None);
@@ -846,7 +846,7 @@ const COLOR_WARN_SETUP: [f32; 4] = [0.95, 0.80, 0.35, 1.0];
 
 fn render_setup_checklist(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSnapshot) {
     let avail = ui.content_region_avail();
-    let content_w = avail[0].clamp(260.0, 560.0);
+    let content_w = (avail[0] - 16.0).clamp(240.0, 560.0);
     let pad_x = ((avail[0] - content_w) * 0.5).max(8.0);
 
     ui.dummy([0.0, 14.0]);
@@ -905,12 +905,12 @@ fn render_setup_step_dotnet(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSn
         }
         Some(DotNetRuntimeStatus::Missing { details, .. }) => {
             ui.text_colored(COLOR_WARN_SETUP, "Step 1: .NET 10 Runtime (Required)");
-            ui.text_colored(COLOR_TEXT_MUTED, details);
+            text_colored_wrapped(ui, COLOR_TEXT_MUTED, details);
             ui.dummy([0.0, 4.0]);
 
             ui.text("Option A: Automatic addon-scoped install");
             ui.text_wrapped(
-                "Downloads Microsoft .NET 10 Runtime (~28 MB, SHA-512 verified) into MistLog's addon folder.",
+                "Downloads a private copy of Microsoft .NET 10 (~28 MB) into MistLog's addon folder. Does not modify your system.",
             );
             if snap.dotnet_install_in_progress {
                 render_busy_pill(ui, "##setup_dotnet_busy", "Installing .NET 10...");
@@ -919,60 +919,67 @@ fn render_setup_step_dotnet(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSn
             }
 
             ui.dummy([0.0, 6.0]);
-            ui.text("Option B: Manual installation");
-            ui.same_line_with_spacing(0.0, 10.0);
-            let mut is_windows = !state.manual_guide_linux;
-            if segmented_toggle_pair(
-                ui,
-                "##dotnet_guide_win",
-                "Windows",
-                "Show Windows instructions",
-                "##dotnet_guide_linux",
-                "Linux (Proton / Wine)",
-                "Show Linux Proton/Wine instructions",
-                &mut is_windows,
+            if ui.collapsing_header(
+                "Option B: Manual installation##setup_dotnet_manual",
+                TreeNodeFlags::empty(),
             ) {
-                state.manual_guide_linux = !is_windows;
-            }
+                let mut is_windows = !state.manual_guide_linux;
+                if segmented_toggle_pair(
+                    ui,
+                    "##dotnet_guide_win",
+                    "Windows",
+                    "Show Windows instructions",
+                    "##dotnet_guide_linux",
+                    "Linux (Proton / Wine)",
+                    "Show Linux Proton/Wine instructions",
+                    &mut is_windows,
+                ) {
+                    state.manual_guide_linux = !is_windows;
+                }
 
-            if state.manual_guide_linux {
-                ui.text_wrapped(
-                    "1. Install the Windows x64 .NET 10.0 Runtime into your GW2 Proton/Wine prefix (or extract the win-x64 zip and set its folder in Settings).\n2. Click Re-check below.",
-                );
-            } else {
-                ui.text_wrapped(
-                    "1. Download and run the .NET 10.0 Runtime (x64) installer from Microsoft.\n2. Click Re-check below (or set a custom folder in Settings).",
-                );
-            }
+                if state.manual_guide_linux {
+                    ui.text_wrapped(
+                        "1. Install the Windows x64 .NET 10.0 Runtime into your GW2 Proton/Wine prefix (or extract the win-x64 zip and set its folder in Settings).\n2. Click Re-check below.",
+                    );
+                } else {
+                    ui.text_wrapped(
+                        "1. Download and run the .NET 10.0 Runtime (x64) installer from Microsoft.\n2. Click Re-check below (or set a custom folder in Settings).",
+                    );
+                }
 
-            if ui.button("Open .NET 10 Download##setup_dotnet_dl") {
-                match open_in_shell(DOTNET_DOWNLOAD_URL) {
-                    Ok(()) => state.shell_error = None,
-                    Err(err) => state.shell_error = Some(err.to_string()),
+                if ui.button("Open .NET 10 Download##setup_dotnet_dl") {
+                    match open_in_shell(DOTNET_DOWNLOAD_URL) {
+                        Ok(()) => state.shell_error = None,
+                        Err(err) => state.shell_error = Some(err.to_string()),
+                    }
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(DOTNET_DOWNLOAD_URL);
+                }
+                ui.same_line_with_spacing(0.0, 6.0);
+                if ui.button("Copy Link##setup_dotnet_copy") {
+                    ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
+                    state.copied_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+                ui.same_line_with_spacing(0.0, 6.0);
+                if ui.button("Re-check##setup_dotnet_recheck") {
+                    send_command(EngineCommand::ProbeEiHealth);
+                }
+
+                if state
+                    .copied_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    ui.same_line_with_spacing(0.0, 6.0);
+                    ui.text_colored(COLOR_KILL, "Copied!");
                 }
             }
-            ui.same_line_with_spacing(0.0, 6.0);
-            if ui.button("Copy Link##setup_dotnet_copy") {
-                ui.set_clipboard_text(DOTNET_DOWNLOAD_URL);
-                state.copied_until = Some(Instant::now() + Duration::from_secs(2));
-            }
-            ui.same_line_with_spacing(0.0, 6.0);
-            if ui.button("Re-check##setup_dotnet_recheck") {
-                send_command(EngineCommand::ProbeEiHealth);
-            }
 
-            if state
-                .copied_until
-                .is_some_and(|until| Instant::now() < until)
-            {
-                ui.same_line_with_spacing(0.0, 6.0);
-                ui.text_colored(COLOR_KILL, "Copied!");
-            }
             if let Some(msg) = &snap.dotnet_action_message {
-                ui.text_wrapped(msg);
+                text_colored_wrapped(ui, COLOR_TEXT_MUTED, msg);
             }
             if let Some(err) = &state.shell_error {
-                ui.text_colored(COLOR_WIPE, err);
+                text_colored_wrapped(ui, COLOR_WIPE, err);
             }
         }
     }
@@ -1017,37 +1024,43 @@ fn render_setup_step_ei(ui: &Ui<'_>, state: &mut SummaryUiState, snap: &UiSnapsh
             }
 
             ui.dummy([0.0, 6.0]);
-            ui.text("Option B: Manual installation");
-            ui.text_wrapped("Point MistLog to an existing GuildWars2EliteInsights-CLI.exe:");
-            let input_w = (ui.content_region_avail()[0] - 90.0).clamp(160.0, 380.0);
-            let _w = ui.push_item_width(input_w);
-            let _ = ui
-                .input_text("##setup_manual_ei_path", &mut state.manual_ei_path)
-                .hint("C:\\path\\to\\GuildWars2EliteInsights-CLI.exe")
-                .build();
-            let committed = ui.is_item_deactivated_after_edit();
-            ui.same_line_with_spacing(0.0, 6.0);
-            let use_clicked = ui.button("Use Path##setup_use_ei_path");
-            if (use_clicked || committed) && !state.manual_ei_path.trim().is_empty() {
-                let mut next = snap.config.clone();
-                next.ei_mode = EiInstallMode::Manual;
-                next.custom_ei_path = Some(std::path::PathBuf::from(state.manual_ei_path.trim()));
-                send_command(EngineCommand::ApplyConfig(next));
-            }
-
-            if ui.button("Open Releases##setup_ei_releases") {
-                match open_in_shell(EI_RELEASES_URL) {
-                    Ok(()) => state.shell_error = None,
-                    Err(err) => state.shell_error = Some(err.to_string()),
+            if ui.collapsing_header(
+                "Option B: Manual installation##setup_ei_manual",
+                TreeNodeFlags::empty(),
+            ) {
+                ui.text_wrapped("Point MistLog to an existing GuildWars2EliteInsights-CLI.exe:");
+                let input_w = (ui.content_region_avail()[0] - 90.0).clamp(160.0, 380.0);
+                let _w = ui.push_item_width(input_w);
+                let _ = ui
+                    .input_text("##setup_manual_ei_path", &mut state.manual_ei_path)
+                    .hint("C:\\path\\to\\GuildWars2EliteInsights-CLI.exe")
+                    .build();
+                let committed = ui.is_item_deactivated_after_edit();
+                ui.same_line_with_spacing(0.0, 6.0);
+                let use_clicked = ui.button("Use Path##setup_use_ei_path");
+                if (use_clicked || committed)
+                    && let Some(normalized) = normalize_ei_exe_path(&state.manual_ei_path)
+                {
+                    let mut next = snap.config.clone();
+                    next.ei_mode = EiInstallMode::Manual;
+                    next.custom_ei_path = Some(normalized);
+                    send_command(EngineCommand::ApplyConfig(next));
                 }
-            }
-            ui.same_line_with_spacing(0.0, 6.0);
-            if ui.button("Re-check##setup_ei_recheck") {
-                send_command(EngineCommand::ProbeEiHealth);
+
+                if ui.button("Open Releases##setup_ei_releases") {
+                    match open_in_shell(EI_RELEASES_URL) {
+                        Ok(()) => state.shell_error = None,
+                        Err(err) => state.shell_error = Some(err.to_string()),
+                    }
+                }
+                ui.same_line_with_spacing(0.0, 6.0);
+                if ui.button("Re-check##setup_ei_recheck") {
+                    send_command(EngineCommand::ProbeEiHealth);
+                }
             }
 
             if let Some(msg) = &snap.ei_action_message {
-                ui.text_wrapped(msg);
+                text_colored_wrapped(ui, COLOR_TEXT_MUTED, msg);
             }
         }
     }

@@ -138,26 +138,6 @@ impl DotNetManager {
         highest_runtime_dir_version(&self.dotnet_dir.join("shared").join(RUNTIME_PRODUCT_NAME))
     }
 
-    /// Removes the managed `.NET` runtime directory and any leftover staging/download artifacts.
-    /// Returns `Ok(true)` if the managed directory existed and was removed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MistLogError::IoPath`] if removing the managed directory fails.
-    pub fn remove_managed_install(&self) -> Result<bool> {
-        let (download_path, staging_dir, backup_dir) = sibling_paths(&self.dotnet_dir, "dotnet");
-        let _ = fs::remove_file(&download_path);
-        let _ = fs::remove_dir_all(&staging_dir);
-        let _ = fs::remove_dir_all(&backup_dir);
-
-        if !self.dotnet_dir.exists() {
-            return Ok(false);
-        }
-        fs::remove_dir_all(&self.dotnet_dir)
-            .map_err(|err| MistLogError::io_path(&self.dotnet_dir, err))?;
-        Ok(true)
-    }
-
     /// Fetches Microsoft's `.NET 10.0` release metadata and resolves the latest `win-x64`
     /// runtime `.zip` URL and SHA-512 hash.
     ///
@@ -311,7 +291,7 @@ impl DotNetManager {
                     };
                 }
                 match probe_dotnet_exe(&exe, Some(&self.dotnet_dir)).await {
-                    Ok(Some(version)) => DotNetRuntimeStatus::Ready {
+                    Ok(Some((version, _))) => DotNetRuntimeStatus::Ready {
                         source: DotNetActiveSource::Managed,
                         version: Some(version),
                         dotnet_root: Some(self.dotnet_dir.clone()),
@@ -341,7 +321,7 @@ impl DotNetManager {
                         };
                     }
                     return match probe_dotnet_exe(&exe, Some(custom_root)).await {
-                        Ok(Some(version)) => DotNetRuntimeStatus::Ready {
+                        Ok(Some((version, _))) => DotNetRuntimeStatus::Ready {
                             source: DotNetActiveSource::ManualCustom,
                             version: Some(version),
                             dotnet_root: Some(custom_root.clone()),
@@ -360,11 +340,13 @@ impl DotNetManager {
                 }
 
                 for candidate in system_dotnet_candidates() {
-                    if let Ok(Some(version)) = probe_dotnet_exe(&candidate, None).await {
+                    if let Ok(Some((version, detected_root))) =
+                        probe_dotnet_exe(&candidate, None).await
+                    {
                         return DotNetRuntimeStatus::Ready {
                             source: DotNetActiveSource::ManualSystem,
                             version: Some(version),
-                            dotnet_root: None,
+                            dotnet_root: detected_root,
                         };
                     }
                 }
@@ -417,9 +399,15 @@ impl DotNetManager {
 }
 
 /// Parses `dotnet --list-runtimes` output and returns the highest installed
-/// `Microsoft.NETCore.App` version in the `10.x` channel.
-pub fn parse_dotnet10_runtime_version(stdout: &str) -> Option<String> {
-    let mut best: Option<((u64, u64, u64), String)> = None;
+/// `Microsoft.NETCore.App` version in the `10.x` channel along with its inferred `DOTNET_ROOT`.
+pub fn parse_dotnet10_runtime_entry(stdout: &str) -> Option<(String, Option<PathBuf>)> {
+    struct BestEntry {
+        parsed: (u64, u64, u64),
+        version: String,
+        root: Option<PathBuf>,
+    }
+
+    let mut best: Option<BestEntry> = None;
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let Some(product) = parts.next() else {
@@ -434,12 +422,32 @@ pub fn parse_dotnet10_runtime_version(stdout: &str) -> Option<String> {
         let Some(parsed) = parse_dotnet10_triplet(version) else {
             continue;
         };
-        let replace = best.as_ref().is_none_or(|(best_ver, _)| parsed > *best_ver);
+        let replace = best.as_ref().is_none_or(|b| parsed > b.parsed);
         if replace {
-            best = Some((parsed, version.to_owned()));
+            let root = extract_dotnet_root_from_runtime_line(line);
+            best = Some(BestEntry {
+                parsed,
+                version: version.to_owned(),
+                root,
+            });
         }
     }
-    best.map(|(_, ver)| ver)
+    best.map(|b| (b.version, b.root))
+}
+
+/// Parses `dotnet --list-runtimes` output and returns the highest installed
+/// `Microsoft.NETCore.App` version in the `10.x` channel.
+pub fn parse_dotnet10_runtime_version(stdout: &str) -> Option<String> {
+    parse_dotnet10_runtime_entry(stdout).map(|(ver, _)| ver)
+}
+
+fn extract_dotnet_root_from_runtime_line(line: &str) -> Option<PathBuf> {
+    let start = line.find('[')?;
+    let rest = &line[start + 1..];
+    let end = rest.find(']')?;
+    let shared_dir = Path::new(rest[..end].trim());
+    let root = shared_dir.parent()?.parent()?;
+    (!root.as_os_str().is_empty()).then(|| root.to_path_buf())
 }
 
 fn parse_dotnet10_triplet(version: &str) -> Option<(u64, u64, u64)> {
@@ -495,7 +503,7 @@ fn system_dotnet_candidates() -> Vec<PathBuf> {
 async fn probe_dotnet_exe(
     executable: &Path,
     dotnet_root: Option<&Path>,
-) -> std::result::Result<Option<String>, String> {
+) -> std::result::Result<Option<(String, Option<PathBuf>)>, String> {
     let mut cmd = build_invocation_command(executable, dotnet_root);
     cmd.arg("--list-runtimes")
         .stdin(Stdio::null())
@@ -522,7 +530,7 @@ async fn probe_dotnet_exe(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_dotnet10_runtime_version(&stdout))
+    Ok(parse_dotnet10_runtime_entry(&stdout))
 }
 
 fn sibling_paths(target_dir: &Path, fallback_name: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -566,6 +574,36 @@ Microsoft.NETCore.App 10.0.9 [C:\\Program Files\\dotnet\\shared\\Microsoft.NETCo
             None
         );
         assert_eq!(parse_dotnet10_runtime_version(""), None);
+    }
+
+    #[test]
+    fn extracts_dotnet_root_from_runtime_line_and_entry() {
+        let line = r"Microsoft.NETCore.App 10.0.16 [C:\Users\dev\scoop\apps\dotnet-sdk\current\shared\Microsoft.NETCore.App]";
+        assert_eq!(
+            extract_dotnet_root_from_runtime_line(line),
+            Some(PathBuf::from(r"C:\Users\dev\scoop\apps\dotnet-sdk\current"))
+        );
+        assert_eq!(
+            extract_dotnet_root_from_runtime_line("Microsoft.NETCore.App 10.0.16"),
+            None
+        );
+        assert_eq!(
+            extract_dotnet_root_from_runtime_line(r"Microsoft.NETCore.App 10.0.16 [C:\dotnet]"),
+            None
+        );
+
+        let sample = "\
+Microsoft.NETCore.App 10.0.2 [C:\\Old\\dotnet\\shared\\Microsoft.NETCore.App]
+Microsoft.NETCore.App 10.0.16 [C:\\Scoop\\dotnet\\shared\\Microsoft.NETCore.App]
+Microsoft.WindowsDesktop.App 10.0.20 [C:\\Other\\dotnet\\shared\\Microsoft.WindowsDesktop.App]
+";
+        assert_eq!(
+            parse_dotnet10_runtime_entry(sample),
+            Some((
+                "10.0.16".to_owned(),
+                Some(PathBuf::from(r"C:\Scoop\dotnet"))
+            ))
+        );
     }
 
     #[tokio::test]

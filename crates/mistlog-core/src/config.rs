@@ -268,14 +268,7 @@ impl AppConfig {
             Err(err) => return Err(MistLogError::io_path(path, err)),
         };
 
-        let raw: serde_json::Value = serde_json::from_str(&content)?;
-        let has_ei_mode = raw
-            .as_object()
-            .is_some_and(|obj| obj.contains_key("ei_mode"));
-        let mut config: Self = serde_json::from_value(raw)?;
-        if !has_ei_mode && config.custom_ei_path.is_some() {
-            config.ei_mode = EiInstallMode::Manual;
-        }
+        let config: Self = serde_json::from_str(&content)?;
         Ok(config)
     }
 
@@ -526,32 +519,5 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
-    }
-
-    #[test]
-    fn legacy_custom_ei_path_without_ei_mode_migrates_to_manual() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        fs::write(
-            &path,
-            r#"{"custom_ei_path": "C:\\Tools\\GuildWars2EliteInsights-CLI.exe"}"#,
-        )
-        .unwrap();
-
-        let cfg = AppConfig::load_from_path(&path).unwrap();
-        assert_eq!(cfg.ei_mode, EiInstallMode::Manual);
-        assert_eq!(cfg.dotnet_mode, DotNetInstallMode::Manual);
-        assert_eq!(
-            cfg.custom_ei_path,
-            Some(PathBuf::from(r"C:\Tools\GuildWars2EliteInsights-CLI.exe"))
-        );
-
-        fs::write(
-            &path,
-            r#"{"ei_mode": "managed", "custom_ei_path": "C:\\Tools\\GuildWars2EliteInsights-CLI.exe"}"#,
-        )
-        .unwrap();
-        let explicit = AppConfig::load_from_path(&path).unwrap();
-        assert_eq!(explicit.ei_mode, EiInstallMode::Managed);
     }
 }
