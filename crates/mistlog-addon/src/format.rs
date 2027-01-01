@@ -561,10 +561,10 @@ mod tests {
             format_local_file_url(win),
             "file:///C:/Program%20Files/Guild%20Wars%202/addons/mistlog/cache/html/abc.html"
         );
-        let unix = Path::new("/home/ph/report #1%2.html");
+        let unix = Path::new("/home/user/report #1%2.html");
         assert_eq!(
             format_local_file_url(unix),
-            "file:///home/ph/report%20%231%252.html"
+            "file:///home/user/report%20%231%252.html"
         );
     }
 
